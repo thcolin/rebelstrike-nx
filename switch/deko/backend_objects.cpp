@@ -121,15 +121,21 @@ WGPUFuture __wrap_wgpuBufferMapAsync(WGPUBuffer h, WGPUMapMode mode, size_t off,
                                      WGPUBufferMapCallbackInfo info) {
   // A write map only picks a staging generation (object lock); a read map records a fence or
   // drains the queue, so it takes the queue lock first.
-  std::optional<kd::QueueLock> queueLock;
-  if (mode & WGPUMapMode_Read)
-    queueLock.emplace();
-  kd::Lock l(kd::mutex);
   if (!(mode & WGPUMapMode_Read)) {
-    if (mode & WGPUMapMode_Write)
-      kd::required(kd::buffers, h, __func__)->prepare_map();
+    {
+      kd::Lock l(kd::mutex);
+      if (!(mode & WGPUMapMode_Write) || kd::required(kd::buffers, h, __func__)->prepare_map(false))
+        return __real_wgpuBufferMapAsync(h, mode, off, n, info);
+    }
+    // every generation still in flight: the queue lock first (lock order), to submit and wait for the oldest
+    kd::QueueLock queueLock;
+    kd::Lock l(kd::mutex);
+    kd::required(kd::buffers, h, __func__)->prepare_map(true);
     return __real_wgpuBufferMapAsync(h, mode, off, n, info);
   }
+  std::optional<kd::QueueLock> queueLock;
+  queueLock.emplace();
+  kd::Lock l(kd::mutex);
   if (info.mode == WGPUCallbackMode_WaitAnyOnly) {
     kd::idle();
     return __real_wgpuBufferMapAsync(h, mode, off, n, info);

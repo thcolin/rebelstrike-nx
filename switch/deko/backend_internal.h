@@ -184,7 +184,9 @@ struct Buffer {
   // generation was measured - and the rotation grew without limit: 20 of them in 35 s, then the
   // allocation inside dkCmdBufCopyBufferToImage failed and took the process with it.
   static constexpr size_t kMaxVersions = 4;
-  void prepare_map() {
+  // false (with mayWait false): every generation is still in flight; the caller takes the queue lock and calls
+  // again with mayWait, which can submit and wait for the oldest one (__wrap_wgpuBufferMapAsync).
+  bool prepare_map(bool mayWait) {
     // A recorded copy pins its exact generation. Reuse a generation only after
     // both CPU command ownership and the native copy fence have released it.
     for (auto &a : versions) {
@@ -192,7 +194,7 @@ struct Buffer {
       if (a.use_count() == ownRefs && a->ready()) {
         active = a;
         mem = a->mem;
-        return;
+        return true;
       }
     }
     // RL-NX: every generation still in flight. Waiting for the oldest one's fence and reusing it keeps
@@ -203,11 +205,18 @@ struct Buffer {
     // away anyway; the extra generations only cost memory. Small buffers keep the full four.
     const size_t maxVersions = size > (16u << 20) ? 2 : kMaxVersions;
     if (versions.size() >= maxVersions) {
+      if (!mayWait)
+        return false;
       std::shared_ptr<Allocation> oldest = versions.front();
       versions.erase(versions.begin());
-      // A bounded wait, not UINT64_MAX: if the GPU is not progressing (a queue that cannot be kicked),
-      // waiting forever hangs the whole game instead of drawing a torn frame.
-      if (oldest->pending && dkFenceWait(&oldest->fence, 2000000ull) != DkResult_Success) {
+      // Its fence can only signal once the commands that use it are submitted, and the GPU may still be reading
+      // it: reused after a 2 ms wait, its next write replaced index and vertex data under queued draws, and
+      // Rebel Strike's title screen faulted the GPU (a draw fetching past its buffers) right after this line
+      // was logged. Submitted if it has to be, then waited for. The wait stays bounded: if the GPU is not
+      // progressing at all, waiting forever hangs the whole game instead of drawing a torn frame.
+      if (oldest->pending && submit_stats().submits < oldest->pendingAfterSubmit)
+        submit("staging generation reuse");
+      if (oldest->pending && dkFenceWait(&oldest->fence, 1000000000ull) != DkResult_Success) {
         static std::atomic<unsigned> s_reuse {0};
         if (++s_reuse == 1 || s_reuse % 240 == 0)
           dklog("staging: reusing a generation whose fence has not signalled (%u times); the GPU is "
@@ -216,11 +225,12 @@ struct Buffer {
       active = oldest;
       versions.push_back(active);
       mem = active->mem;
-      return;
+      return true;
     }
     active = allocation(size, "mapped staging generation");
     versions.push_back(active);
     mem = active->mem;
+    return true;
   }
 };
 extern std::unordered_map<WGPUBuffer, std::shared_ptr<Buffer>> buffers;
