@@ -1,0 +1,101 @@
+# Known issues
+
+Problems that are understood but not properly fixed yet. Once Issues are enabled on GitHub, these move there.
+
+## Hangar shadows flicker with the exact box offset / viewport placement
+
+The hangar's shadows (co-op and single-player ship select) flicker when drawing areas are placed exactly where the GameCube puts them. The water's ripple map needs that exact placement, so for now Red Three uses it for the ripple map only and the old placement everywhere else (commit 343ddb3).
+
+### Background
+
+The game sets the scissor box offset field to 171. The SDK writes it as `(offset + 342) >> 1`, so that means no offset. Dolphin places viewports at `xOrig - wd - 2 * field`, which agrees.
+
+Red Three's bridge (`src/runtime/gfx/gx_bridge.cpp`) used to read the field as `2 * field - 340`, which gives an offset of 2. Aurora reads viewport origins with a bias of 340 instead of 342. The bridge made up for the 2 pixels by shifting the projection inside a viewport that sat 2 pixels lower and to the right. Geometry landed in the right place, but the first two rows and columns of every viewport were clipped and never drawn.
+
+- **Water:** the ripple map is drawn every frame into a 256x256 viewport at the EFB's corner, copied to IA8 and tiled across the water. The undrawn rows and columns showed as a line along every tile edge. The exact placement fixes it.
+- **Hangar shadows:** with the exact placement everywhere, they flicker and show as blocky dark squares on the floor, at 1x, 3x and "Window size". With the old placement they're fine.
+
+### What's known
+
+Comparing F10 captures from the two modes, the bridge sends Aurora identical scissors and equivalent viewports and projections. The only difference is which edge pixels get drawn.
+
+The shadow silhouettes are drawn into 96x96 and 224x224 viewports at the EFB's corner, with a scissor one pixel inside (343-436 for 96x96). They're copied twice (clear off, then clear on), plus a 96x96 pass at EFB x=512. With the old placement, the silhouettes have a 2-pixel empty border at the top and left; with the exact placement, 1 pixel. My guess is that something downstream needs the wider border, such as how the shadow textures are reduced or sampled near their edges. Not confirmed.
+
+### To reproduce
+
+- `R2_BOXBIAS=342` places every viewport exactly (`run_exact_offset.bat` on the test PC).
+- Go to the hangar or ship select and watch the floor shadows.
+- F10 dumps include `SENT` lines showing what the bridge passes to Aurora.
+
+### Fix
+
+Find what in Aurora or the bridge depends on the old placement for the shadow passes, then use the exact placement everywhere and remove `rippleMapViewport()` and the `legacyBoxBias()` path.
+
+## Short pauses at cuts into cutscenes and at the hangar launch
+
+**Idle skip (November 2026, needs a test on a real PC):** most of a pause was the game idling - waiting for retraces across its video mode switch and for disc and ARAM completions. While the VI is off or no frame has come for 40 ms, an idle wait for an event at most 50 ms away now jumps the guest clock to it (`idleSkip` in events.cpp, part of Fast loading; `R2_NO_IDLE_SKIP=1` turns it off). The stall reports say how much was skipped. It can't be measured in the cloud (its software renderer is too slow).
+
+The picture holds for about 0.13–0.15 s when a mission cuts to a cutscene (Relics of Geonosis: the ships arriving, the transport leaving) and for a few frames at the hangar launch. It's noticeable at 60 fps.
+
+### What's known
+
+- The game does this itself: it stops drawing while it loads the cutscene's data and sets it up, switches video modes (VI off, then 304-line letterbox: two retraces), and pages code and data in from ARAM. A GameCube pauses (or shows black) here too, for longer.
+- Red Three made it much longer; fixed in November 2026: the timer thread slept ~0.5 ms after every event, so each of the game's ~640 back-to-back 4 KiB disc reads took that long (mission load 2.3 s → 0.4 s, the cut 0.5 s → 0.15 s); fast loading's disc command overhead is 0.05 ms; frames the game draws while the VI is off are shown; with widescreen, the one frame drawn for the old XFB height at a cut is skipped.
+- Tested and ruled out: keeping cutscenes letterboxed in widescreen (`R2_NO_LETTERBOX_FILL=1`), near-instant disc reads (`R2_DVD_OVERHEAD=5`: removes the small hitch at the hangar launch, ~18 ms off the cut).
+- `R2_STALL_MS=<ms>` with `R2_STALL_DETAIL=1` reports short hitches with every function's share; `R2_COPY_LOG=1` shows the frames around a cut.
+
+### Fix ideas
+
+Have the game load the next cutscene in the background while it keeps playing (prefetch its resources ahead of the trigger), or come back with fresh ideas once more of the game is understood.
+
+## One-off crash on the title screen (unconfirmed)
+
+Log 23:41:25 (play.bat, 16:9, the build with Aurora patch 0041): the game's own code read address 4 at 0x80006800 (called from 0x80007A18, a per-frame walk over an engine list; 0x800078E8 < 0x7F3B73F8) while buttons were being pressed on the title screen. The next launch of the same build was fine. If it comes back, take patches 0039-0041 out one at a time.
+
+## Water lines at fractional widescreen scales (fixed)
+
+Lines along every water tile's edge at 16:9 "Window size" (none at 4:3 or 1440p): the ripple map was drawn and copied at a fractional horizontal scale (6.67 at 5x). Patch 0041 draws scratch render-to-texture passes at one scale on both axes. Confirmed fixed.
+
+## Wide culling (issue #1): water looks off
+
+`R2_WIDE_CULLING=1` widens the game's own camera so objects at the sides of 21:9 and 16:9 screens are no longer culled. It plays through Geonosis without crashing now (the crash was a texgen count of 9, clamped in `patches/aurora/0037`), and the edges look right. But the water looks wrong with it on and fine with it off, so it stays off by default.
+
+### What's known
+
+- The water is drawn with 2 indirect stages and 6 texgens: a ripple map (256x256, drawn every frame at the EFB corner) and most likely a copy of the screen for refraction.
+- With wide culling, the camera's projection reaches Aurora already widened (aspect 2.528 at 21:9) and Aurora leaves it alone. Without it, Aurora widens the 4:3 projection itself. If one of the water's texgens maps positions to the screen copy with a matrix built from the camera, the two cases sample the copy differently.
+- An F10 dump over water with wide culling on: `gx_frame_3157.txt` (first level, 21:9).
+
+- Screenshot (21:9, first level): the river is almost black, with faint diagonal lines where the water's tiles meet.
+- The dump shows no separate reflection camera: the frame draws the ripple map (256x256), a 32x32 and a 48x48 pass, an 8x8 pass at EFB x 514 (most likely the sun-visibility test the game reads back with EFB peeks), then the scene. The water's texgens use world-space matrices (0x84, 0xA8) and post matrices 0x584 / 0x5D8, not a screen projection, so the screen-copy idea above looks less likely.
+- Edges cull again while the game turns the player around at a map boundary. That camera probably doesn't go through the camera update (0x7F3AA460) the HLE widens; MTXPerspective's third caller (0x7F59EB10) is a candidate.
+
+- Crash (log 23:20:46, 21:9): 1.6 s after the first widened frames, on a loading frame, fiber 4 read an unmapped address (5C06CA09) at 0x7F3E5FB0 (inside 0x7F203E28, a reader called from 0x7F3E6AAC). The earlier runs with the texgen clamp didn't crash. Likely the same overflow that makes the texgen count 9: some per-frame list sized for the 4:3 view takes more entries than it holds and corrupts memory. The clamp hides the symptom in the renderer, not the overflow. GXSetNumTexGens (0x7F63772C) callers with computed counts: 0x7F2F2FBC (r26 = 4 or 5), 0x7F3B5474 (`lbz r3,7(r28)`); the 9 seen so far came through display lists called from main.dol (0x8000902C) and the 0x7F395998 / 0x7F399520 path.
+
+Found and fixed (November 2026), from a headless run in the cloud from a save state, with R2_WATCH on the texgen counter: it isn't a list. The game's texgen allocator (0x7F3B55FC) has no limit, and with the wider camera some draws get a 9th texgen (more projected shadows or light layers on them, through 0x7F3D2250 and the layer loop 0x7F3C74A0). The SDK's GXSetTexCoordGen2 (0x7F6374AC) then indexed its 8-entry matrix-index jump table with 8 and jumped into whatever followed it. `hle GXSetTexCoordGen2` now drops a texcoord past 7 (logged as "GXSetTexCoordGen2 for texcoord 8 ... dropped"), and Aurora clamps the count (patch 0037). Runs from the save state and through the attract mode at 21:9 with wide culling no longer crash.
+
+### Next
+
+Check the water and the map-edge turn-around with wide culling on, then consider turning it on by default. Compare with wide culling off at the same spot (is the water dark there too?). Get a real picture of it (F10 only dumps GX commands), compare the water's texgen matrices with and without wide culling, and see which texgen reads the screen copy.
+
+### Stutter comes first
+
+Sam's call after the Geonosis run: the cutscene and hangar stutter above matters more than the culling. Widescreen isn't worth much if the game doesn't feel smooth.
+
+## Guns of Dubrillion, reported 2026-11-24 (16:9, 2160p, build of 17:56)
+
+Captures (text and picture) are in `Playtesting\user\logs`; the numbers are the `gx_frame_<n>` files.
+
+| Issue | Captures | What they show | Next step |
+| --- | --- | --- | --- |
+| Sky: a hard horizontal line, a flat band below the clouds | 80376 (flight), 104881, 110006 (intro cutscene), 129638 (AT-ST cockpit) | The cloud layer ends at a straight edge about halfway up. Ruled out: clipping switched off for the sky (XF 1005 is 0 for every draw in 80376 and 104881). Same look as the Destrillion sky line (41837). | Find the sky's draws by switching draws off (`R2_GX_SKIP` with the capture's `DRAW #` numbers) and compare their projection with the scene's. Reproduced headless (November 25, 1x, 4:3): the first second of Guns of Dubrillion's launch cutscene shows a thin pale arc across the overcast, bowed down in the middle (the far edge of something level above the camera). Ruled out: the far plane (clamping depth there instead of clipping, R2_FAR_CLIP, changes nothing); the blended draws (blend 0054AD switched off, the arc stays). How: mission.sh to the cutscene with `R2_STATE_SCRIPT=80:save:5`, then runs that load slot 5 at 15 s and dump frame 925 (`R2_GX_DUMP=925,1`; frame-number dumps keep the same view, time-based ones drift). Next: skip ranges of draws with a vblank window (`850-1700:i<a>-<b>`; draw numbers shift a little between frames, so leave the last ~40, the cutscene's composite, alone), or test whether the arc is the clear colour showing through a gap between two opaque sky pieces. Narrowed further: the sky is two meshes, a cloud band (CMPR 256x32, wrap repeat, about draws 2033-2067) and above it a dome with an 8x128 RGBA8 gradient (about 2068-2101); the arc is exactly where they meet. Not a gap (`R2_CLEAR_TEST=1` clears copies to magenta; the arc stays pale), not the gradient's wrap (clamping its V changes nothing). Left: depth at the seam (the dome is drawn after the band with a less-or-equal test; reversed float depth rounds differently from the console's 24-bit integer depth, which can leave a row of the band's pale top showing). |
+| Cutscene: scenery missing at the picture's edge | 104245 (black wedge, bottom left), 104521 | Letterboxed frames keep the game's own 4:3 culling volume while the picture is opened to 16:9. | The wide-culling hook (`hle_game_glre64.cpp`) for letterboxed frames. |
+| Missile lock indicator away from its target; AT-ST crosshair moves between cockpit and chase view | 112901, 129638 | 2D sprites that follow a 3D point are placed by the HUD rules (kept 4:3, anchored) instead of over the widened picture. Same family as the on-foot target indicator and the targeting computer highlights. | Identify these draws and give them the screen-space rule (`screenSpace2D`). |
+| Shadows too dark (hangar floor black) | 156639 | The frame opens with two orthographic passes into the 256x256 area at the EFB's corner (shadow maps), each copied twice: as I8 without clearing, then at half size as I4 with clearing. These passes sit exactly on their area (no 2-pixel bias), so Aurora patch 0051 does not move them. Cause not found. | Look at the two copies themselves in a headless run (F10 saves each EFB), then at how the I4/I8 copies are converted. See also the hangar shadow entry above: the same passes. |
+
+Requests from the same session:
+
+- **Turrets and the AT-AT: aim that stays put.** The game reads the stick as a position that springs back, so the aim returns when the stick does. An option (launcher) to hold the aim needs the stick integrated into a held position while in those sections, and so a way to tell those sections from flight, where the stick must stay as it is. Not started: the section has to be found in the game's state first (or a button toggles it as a first version).
+- **AT-ST cockpit: vertical aim a little less sensitive.** A per-section scale on the stick's y; needs the same knowledge of the section.
+
+**Save states and textures (seen November 25, headless):** after loading a state saved in Guns of Dubrillion's gameplay, one building on the walkway (the round tower beside it) draws with a garbage texture (rainbow noise) for at least 10 s; the rest of the scene is right. Most likely a texture the renderer replay ("renderer state replayed") doesn't restore, so the game's draw samples stale memory. Not looked into yet; it doesn't happen without a load.

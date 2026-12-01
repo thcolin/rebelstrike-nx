@@ -1,0 +1,31 @@
+# Function names for GLRE64 (Star Wars: Rebel Strike, USA rev 0), identified by analysis.
+# <address> <name>
+# Dolphin OS (main.dol text), found by their instruction patterns and laid out as in Rogue Leader
+80022f20 OSDisableInterrupts     # mfmsr; clear EE; mtmsr; return the old EE
+80022f34 OSEnableInterrupts
+800222c0 OSSaveContext           # stmw r13,0x34(r3); GQRs; returns 0, then 1 when the context is loaded
+80022340 OSLoadContext           # lmw r13,0x34(r3) ... rfi
+80022444 OSInitContext           # stw r4,0x198(r3) (SRR0); stw r5,4(r3) (stack)
+80022874 OSReport                # printf-like; saves f1-f8 when cr1[6] is set (varargs)
+80023c30 RealMode                # srr0 = r3 & 0x3FFFFFFF, MSR[IR,DR] off, rfi: runs Config24MB (80023b30) / Config48MB (80023bb0)
+8001fff0 PPCHalt                 # sync; nop; li r3,0; nop; b . (the end of every fatal path)
+# The loader's VM fault entry (DSI vector stub -> here): builds a 716-byte frame, calls the
+# pager kept at 0x800A1C28 as pager(2, frame) (game.h: pagerPtr), rfi
+8003d190 VMFaultEntry
+80026c9c OSGetTick               # mftb r3; blr
+80031e00 AIInitDMA               # AI DMA start/length registers (0xCC005030..)
+# MusyX, linked into the VM text (Rogue Leader has it in main.dol). r13 = 0x800A88A0.
+7f65a6e0 salCallback             # AI DMA callback: AIInitDMA(next of 4 x 0x280 blocks at r13-24764), salLastTick r13-24780,
+                                 # salLogicIsWaiting r13-24772 / salLogicActive r13-24776 (game.h)
+7f65aa0c salCtrlDsp              # salBuildCommandList + mails 0xBABE0000|size and the list
+7f664124 salBuildCommandList     # nsDelay (r4) < 200 -> base cycles, else more (10430 base, as Rogue Leader)
+# Cameras (found for widescreen: issue #1)
+7f3af42c ViewportAspect          # (viewport r3) -> f1: the viewport's width * the screen's pixel aspect (render mode +4) / its height; 4:3 for a 512x448 mission viewport. Callers: the camera update 0x7F3AA460 (0x7F3AA47C), 0x7F5BC93C (straight to MTXPerspective), 0x7F59EB10 (twice; stores it in small data)
+7f3aa460 CameraUpdate            # (camera r3, viewport r4): aspect +0x90 = ViewportAspect * factor +0x8C; fov +0x64/+0x68 -> tangents +0x6C/+0x70; projection at +0x244 (MTXPerspective); culling volume 0x7F3AA824 (side planes from the tangents)
+7f3aa824 CullingVolume           # (camera r3): the view volume's planes from the tangents +0x6C (horizontal) / +0x70 (vertical); what the scene and terrain are culled with
+7f20b5f0 MTXPerspective          # (out r3, tan(fovY/2) f1, aspect f2, near f3, far f4): the SDK's, from the tangent
+7f6374ac GXSetTexCoordGen2       # (dst r3, func r4, src r5, mtx r6, normalize r7, post mtx r8): the SDK's; its matrix-index switch reads a table of 8 by dst
+# HUD (found for the AT-ST's reticle: item 13)
+7f59e2d4 HudElementDraw          # (element r3, its pixel offset record r4, colour r5, matrix r6, alpha f1): one HUD piece with the 2D transform at 0x8009EEAC (x, y NDC, then the pixel scales; set by 0x7F59E200)
+7f59dc2c HudPanels               # the HUD's 4:3 panels (radar, weapon box, shield ring and figure, wingman D-pad) and their additive flashes; from 0x7F3A8FF0 with its state at 0x7F863F50, only while +0x10 is set and +0x12 clear
+7f5b4298 TargetingHud            # the aim reticles and target markers (mode at +4 of its state): each piece placed by 0x7F59E200 at a point projected with the scene's camera, drawn with HudElementDraw (calls from 0x7F5B4298-0x7F5B59AC)

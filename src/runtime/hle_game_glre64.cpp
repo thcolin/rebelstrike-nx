@@ -1,0 +1,803 @@
+// Game-side hooks for Rebel Strike (GLRE64): the game's cameras widened for the display
+// (hle_ViewportAspect), the hold-to-skip for cutscenes and the passcode unlocks (unlocks::,
+// below). Rogue Leader's other cheats (invincibility, infinite bombs, ...) are not here yet.
+#include "funcs.h"
+#include "runtime.h"
+#include "savestate.h"
+#include "settings.h"
+#include "hw/gx_fifo.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+
+namespace rt {
+
+// Hold B to skip a cutscene. Rebel Strike lets Start skip only some cutscenes (the launch
+// scenes before Destrillion and Dubrillion play to the end), so holding B for a second in a
+// letterboxed cinematic (the VI scans out fewer than 400 lines there, 448 in play) or a movie
+// (frames of one textured quad: the opening movie) runs the game
+// flat out to the scene's own end, as Rogue Leader's skip does (hle_game_gswe64.cpp): retraces at
+// kSkipHz, nothing drawn (gx_bridge.cpp), the audio clock as fast and muted, disc reads faster so
+// streamed audio keeps up. The game's logic is untouched, so the scene ends the way it would
+// have: the skip stops after kFullFrames frames that are not letterboxed, or after kMaxSkip
+// seconds whatever happens. A held press can't start it by accident, so it is always on.
+// While B is held the screen shows how long is left (gfx::cinematicHoldProgress, menu.cpp).
+constexpr int kSkipHz = 600;
+constexpr double kHoldSeconds = 1.0;
+constexpr int kFullFrames = 30;
+constexpr double kMaxSkip = 180.0;
+static bool s_skip = false;
+static bool s_skipMovie = false;  // skipping while a movie plays (ended from hleFrame)
+static u32 s_r13 = 0;              // the game's small-data base (from its camera update)
+static u32 s_sceneFrames = 0;      // frames a real-time cutscene's time has been moving (hle_ViewportAspect)
+static u32 s_sceneLast = 0;        // hleFrame's frame count when hle_ViewportAspect last saw one
+static u32 s_hleFrames = 0;
+static u32 s_sceneSeen = 0, s_sceneSeenFlags = 0, s_sceneSeenTime = 0;  // the scene noteScene last saw (the skip's progress lines)
+static float s_holdProgress = 0.f;
+bool cinematicSkip() { return s_skip; }
+float cinematicHoldProgress() { return s_skip ? 0.f : s_holdProgress; }
+
+static void endSkippedMovie(u32 r13);  // (below)
+
+static void unlocksFrame();  // (below)
+static void hangarFrame();
+
+// Widescreen: the HUD's corner pieces at the screen's edges (settings hud_edges, as Rogue
+// Leader's flight HUD: hle_game_gswe64.cpp). The HUD's 4:3 panels - radar, weapon box, shield
+// ring and its figure, the wingman D-pad, their flashes - are drawn by 0x7F59DC2C (called from
+// 0x7F3A8FF0 with its state at 0x7F863F50) only while the byte at +0x10 is set and the one at
+// +0x12 is clear; Aurora then moves each 2D piece clearly on one side, and each off-centre
+// camera (the figure's, the radar's), to that edge (AuroraSetHudAnchoring). Not in letterboxed
+// cinematics or while one is skipped.
+static void hudEdgesFrame() {
+    constexpr u32 kHudPanels = 0x7F863F50u;
+    const auto& s = settings::get();
+    const u32 lines = viXfbLines();
+    // (bss in the game's virtual memory: not mapped at boot, and the retrace must not take the
+    // game's page fault)
+    const bool panels = vmMapped(kHudPanels) && rd8(kHudPanels + 0x10) != 0 && rd8(kHudPanels + 0x12) == 0;
+    gfx::setHudAnchoring(s.hudEdges && settings::aspectValue(s.aspect) != 4.f / 3.f && panels && !s_skip &&
+                         !(lines > 0 && lines < 400));
+}
+
+void hleFrame() {
+    unlocksFrame();
+    hangarFrame();
+    hudEdgesFrame();
+    static const bool off = envFlag("R2_NO_HOLD_SKIP");
+    if (off) return;
+    static u64 lastTb = 0;
+    const u64 tb = tbNow();
+    const double real = lastTb ? std::min(std::max(double(tb - lastTb) / double(kTbClock), 0.0), 0.25) : 1.0 / 60.0;
+    lastTb = tb;
+    const u32 lines = viXfbLines();
+    // A movie (the opening one plays full frame, 450 lines): the game draws each picture as one
+    // textured quad, so a run of frames with at most two draws is one - while the disc is
+    // streaming a movie file. Loading and results screens are as bare: counted as movies, a skip
+    // ran on past the end of Hoth's last movie for over a minute (most likely into a screen that
+    // waits for a press, not drawn while skipping) until a press ended it.
+    static int bareFrames = 0;
+    bareFrames = gfx::lastFrameDraws() <= 2 ? bareFrames + 1 : 0;
+    const bool movie = bareFrames >= 30 && secondsSinceMovieRead() < 2.0;
+    static bool wasMovie = false;
+    if (movie != wasMovie) {
+        logf("skip", "movie %s", movie ? "playing" : "over");
+        wasMovie = movie;
+    }
+    // A real-time cutscene shown full frame (the front end's opening, the characters dancing on a
+    // lit floor) is neither letterboxed nor a movie: its scene object is playing (seen by the
+    // camera update within the last few frames)
+    s_hleFrames++;
+    // (on by default: the menus play no such scene, so holding B to go back starts no skip there
+    // (tested headless: main menu, Select Game, and B held in flight); R2_SCENE_SKIP=0 turns it off)
+    static const bool sceneSkip = [] {
+        const char* v = getenv("R2_SCENE_SKIP");
+        return !v || !*v || strcmp(v, "0") != 0;
+    }();
+    const bool scene = sceneSkip && s_sceneFrames >= 30 && s_hleFrames - s_sceneLast < 10;
+    const bool cinematic = (lines > 0 && lines < 400) || movie || scene;
+    s_skipMovie = s_skip && movie;
+    if (s_skipMovie && s_r13) [[unlikely]] endSkippedMovie(s_r13);
+    static u32 lastLines = 0;
+    if (lines != lastLines) {
+        logf("skip", "VI scans out %u lines (%s)", lines, lines > 0 && lines < 400 ? "letterboxed cinematic" : "full frame");
+        lastLines = lines;
+    }
+    const bool b = (padState(0).buttons & 0x0200) != 0 && !gfx::menuOpen();  // PAD_BUTTON_B
+    static double held = 0;
+    if (!s_skip) {
+        held = cinematic && b ? held + real : 0;
+        s_holdProgress = float(std::min(held / kHoldSeconds, 1.0));
+        if (held >= kHoldSeconds) {
+            s_skip = true;
+            held = 0;
+            s_holdProgress = 0.f;
+            logf("skip", "B held: skipping to the end of the cutscene");
+            viSetRate(kSkipHz);
+            setDvdBoost(50.0);
+            setAudioSpeed(8.0, true);
+        }
+        return;
+    }
+    // The game's own skip where it has one: A tapped through the skip (pressed 4 frames of every 12)
+    // ends a cutscene that A skips at once, faster than running it out; one that A doesn't skip
+    // just keeps running out. Only while the cinematic or movie is on screen, so the presses
+    // stop with it.
+    static u32 pulse = 0;
+    // (not through movies: A doesn't end them, and taps running on past a movie's end reached the
+    // menus that came after it)
+    g_injectButtons = cinematic && !movie && (pulse++ % 12) < 4 ? 0x0100 : 0;  // PAD_BUTTON_A
+    static int fullFrames = 0;
+    static double skipping = 0, lastReport = 0;
+    fullFrames = cinematic ? 0 : fullFrames + 1;
+    skipping += real;
+    // Every 2 s of a skip: what it is waiting for (Sam's first co-op mission sat 22 s letterboxed
+    // before its cutscene's clock started; the scene's state and the disc show why next time)
+    if (skipping - lastReport >= 2.0) {
+        lastReport = skipping;
+        float t = 0.f;
+        memcpy(&t, &s_sceneSeenTime, 4);
+        logf("skip", "%.0f s in: %s, scene %08X%s at frame %.0f, %u draws last frame, last movie read %.1f s ago",
+             skipping, movie ? "movie" : cinematic ? "letterboxed" : "full frame", s_sceneSeen,
+             s_sceneSeen && (s_sceneSeenFlags & 0x20000000u) ? " (time frozen)" : "", s_sceneSeen ? t : 0.f,
+             gfx::lastFrameDraws(), std::min(secondsSinceMovieRead(), 999.0));
+    }
+    if (fullFrames >= kFullFrames || skipping > kMaxSkip) {
+        logf("skip", "back to play after %.1f s%s", skipping, skipping > kMaxSkip ? " (time limit)" : "");
+        s_skip = false;
+        s_skipMovie = false;
+        g_injectButtons = 0;
+        fullFrames = 0;
+        skipping = 0;
+        lastReport = 0;
+        viSetRate(settings::get().fps);
+        setDvdBoost(1.0);
+        setAudioSpeed(1.0, false);
+    }
+}
+
+// Widescreen at the source. Aurora widens perspective projections on a wider target, but the
+// game culled with its own 4:3 view volume: at 21:9 the ground and objects at the screen's sides
+// were missing (issue #1). The camera update (0x7F3AA460, camera r3) takes its aspect (+0x90 =
+// this * the camera's factor +0x8C) from ViewportAspect (0x7F3AF42C; viewport r3): the viewport's
+// size times the screen's pixel aspect (a 512-wide mission viewport, stretched 1.249 by the VI, is
+// 4:3). From it and the fov come the tangents +0x6C/+0x70, the projection (0x7F20B5F0, the
+// SDK's MTXPerspective from tan(fovY/2)) and the culling volume (0x7F3AA824: side planes from
+// the tangents). So for the two callers that set up 3D cameras - the camera update and
+// 0x7F5BC93C, which builds its own projection from it - ViewportAspect answers the display's
+// aspect: the game renders and culls for it, and Aurora, told that projection is already wide,
+// leaves it alone. A letterboxed frame (cinematics: 304 lines) keeps the game's own, which
+// Aurora opens as before.
+// On by default (setting wide_culling, Display page; R2_WIDE_CULLING=0/1/2 overrides: 1 the camera
+// update, 2 both callers). It used to be off: with the wider volume the game crashed in the first mission frame
+// ("invalid alpha comp 16711935" from its display-list drawing, 0x80008EB8 < 0x7F3B021C): most
+// likely one of its fixed-size per-frame buffers overflowing with the extra objects, as Rogue
+// Leader's terrain tables did (hle_game_gswe64.cpp). It was a 9th texgen: hle_GXSetTexCoordGen2 below.
+static std::atomic<float> s_displayAspect{4.f / 3.f};
+
+void setGameAspect(double aspect) {
+    const float previous = s_displayAspect.exchange(float(aspect), std::memory_order_relaxed);
+    if (previous != float(aspect)) logf("wide", "game camera aspect: the display's, %.4f", aspect);
+}
+
+constexpr u32 kCameraUpdateRet = 0x7F3AA480u;  // 0x7F3AA47C in the camera update (camera r31)
+constexpr u32 kSceneCameraRet = 0x7F5BC940u;   // 0x7F5BC93C: its aspect goes straight to MTXPerspective
+
+static void endSkippedCutscene(Ctx& c);  // (below)
+static void noteScene(Ctx& c);
+
+// The lines the frame being drawn is shown at. While the game switches video modes (at each cut
+// to and from a 304-line cinematic) the VI scans out nothing for about 0.1 s, and the frames drawn
+// meanwhile are shown at their own height (gx_bridge.cpp). Taken for 4:3 frames, a cinematic's
+// first frames had their camera widened as gameplay's is (aspect 2.105 to 2.994 at 1.9:1): the
+// Emperor's hologram and co-op cutscenes opened zoomed out for a few frames, then jumped. The
+// camera's own aspect tells which picture those frames are: 4:3 stretched by 480 / lines in a
+// letterboxed one. (Only up to a 253-line picture: a split screen's half, 512x224 at 8:3, is not
+// a letterboxed frame.)
+static u32 pictureLines(double aspect) {
+    if (const u32 lines = viXfbLines()) return lines;
+    const double stretch = aspect / (4.0 / 3.0);
+    if (!(stretch > 1.05 && stretch < 1.9)) return 0;
+    const u32 lines = u32(std::lround(480.0 / stretch));
+    static int logged = 0;
+    if (logged < 6 && ++logged) logf("wide", "VI off (mode switch): camera of aspect %.4f taken as a %u-line picture", aspect, lines);
+    return lines;
+}
+
+void hle_ViewportAspect(Ctx& c) {
+    const u32 lr = c.lr;
+    const u32 camera = c.r[31];  // (the camera update keeps its camera there; preserved by the call)
+    const u32 viewport = c.r[3];
+    f_7F3AF42C_orig(c);
+    struct DiagOut { ~DiagOut() { if (fn) fn(); } std::function<void()> fn; } diagOut;
+    static const bool diag = envFlag("R2_WIDE_DIAG");
+    if (diag) {
+        const double in = c.f[1];
+        diagOut.fn = [&c, lr, camera, viewport, in] {
+            static int n = 0;
+            if (n > 20000) return;
+            struct K { u32 lr, cam; float out; };
+            static K seen[64]; static int ns = 0;
+            const float out = float(c.f[1]);
+            for (int i = 0; i < ns; i++) if (seen[i].lr == lr && seen[i].cam == camera && seen[i].out == out) return;
+            if (ns < 64) seen[ns++] = {lr, camera, out}; else seen[n % 64] = {lr, camera, out};
+            n++;
+            logf("wdiag", "VA lr %08X cam %08X vp %08X in %.4f out %.4f vi %u", lr, camera, viewport, in, out, viXfbLines());
+        };
+    }
+    s_r13 = c.r[13];
+    noteScene(c);
+    if (s_skip && !s_skipMovie) [[unlikely]] endSkippedCutscene(c);  // (every frame a camera is updated)
+    if (lr != kCameraUpdateRet && lr != kSceneCameraRet) return;
+    // R2_WIDE_CULLING=1: the camera update only; 2: 0x7F5BC93C too (it builds small render-to-
+    // texture views - the crash came right after a 96x96 one)
+    static const int wideEnv = [] {
+        const char* e = getenv("R2_WIDE_CULLING");
+        return e && *e ? atoi(e) : -1;
+    }();
+    const int wideCulling = wideEnv >= 0 ? wideEnv : settings::get().wideCulling ? 1 : 0;
+    const bool gameCulling = wideCulling <= 0 || (lr == kSceneCameraRet && wideCulling < 2);
+    const double display = s_displayAspect.load(std::memory_order_relaxed);
+    const double aspect = c.f[1];
+    const u32 lines = pictureLines(aspect);
+    if (gameCulling || display < 4.0 / 3.0 + 0.01 || !(aspect > 0.5 && aspect < 8.0)) return;
+    // The picture's shape as the game draws it: 4:3, or in a letterboxed frame (the 304-line
+    // cinematics, the turn-around at a map's edge) 4:3 stretched by 480 / lines, which Aurora
+    // stretches further to fill the display (letterbox fill). Its camera widens by what the
+    // display adds on top; without it the sides were culled again during the turn-around.
+    double picture = 4.0 / 3.0;
+    if (lines && lines < 408) {
+        static const bool noFill = getenv("R2_NO_LETTERBOX_FILL") && atoi(getenv("R2_NO_LETTERBOX_FILL"));
+        if (noFill || lines < 200) return;
+        picture = 4.0 / 3.0 * 480.0 / double(lines);
+    }
+    if (display < picture * 1.005) return;  // (the display is no wider than the picture)
+    const double wide = rsingle(aspect * display / picture);
+    c.f[1] = c.ps1[1] = wide;
+    // the projection's aspect: the camera update multiplies by the camera's factor (+0x8C)
+    double projection = wide;
+    if (lr == kCameraUpdateRet) {
+        const u32 bits = rd32(camera + 0x8C);
+        float factor;
+        memcpy(&factor, &bits, 4);
+        if (factor > 0.1f && factor < 10.f) projection = rsingle(wide * factor);
+    }
+    gfx::noteWidenedAspect(float(projection), true);  // (mid-frame: Aurora gets it at the frame boundary)
+}
+
+// Letterboxed cinematics wider than the display (the 304-line ones: 2.1:1 on a 16:9 screen) are
+// filled the other way: Aurora keeps their width and opens the picture up and down. The game
+// still culled with its own, shorter volume, so the top and bottom of the opened picture had
+// nothing in them: the ground's tiles ended in a black sawtooth there (Imperial Academy Heist's
+// flyover, Defenders of Ralltiir's opening and the AT-AT lasso). For that camera the volume is
+// built with its vertical tangent (+0x70) opened by as much, and put back after; the projection
+// keeps the game's (Aurora opens it).
+void hle_CullingVolume(Ctx& c) {
+    const u32 camera = c.r[3];
+    if (static const bool diag = envFlag("R2_WIDE_DIAG"); diag) {
+        static int n = 0;
+        struct K { u32 lr, cam, a, tx, ty; };
+        static K seen[64]; static int ns = 0;
+        const K k{c.lr, camera, rd32(camera + 0x90), rd32(camera + 0x6C), rd32(camera + 0x70)};
+        bool found = false;
+        for (int i = 0; i < ns; i++) if (!memcmp(&seen[i], &k, sizeof k)) found = true;
+        if (!found && n < 20000) {
+            if (ns < 64) seen[ns++] = k; else seen[n % 64] = k;
+            n++;
+            float a, tx, ty; memcpy(&a, &k.a, 4); memcpy(&tx, &k.tx, 4); memcpy(&ty, &k.ty, 4);
+            logf("wdiag", "CV lr %08X cam %08X aspect %.4f tanX %.4f tanY %.4f (x/y %.4f) vi %u", c.lr, camera, a, tx, ty, tx / ty, viXfbLines());
+        }
+    }
+    double open = 1.0;
+    float aspect;
+    const u32 bits = rd32(camera + 0x90);
+    memcpy(&aspect, &bits, 4);
+    const u32 lines = pictureLines(aspect);
+    const double display = s_displayAspect.load(std::memory_order_relaxed);
+    static const bool noFill = getenv("R2_NO_LETTERBOX_FILL") && atoi(getenv("R2_NO_LETTERBOX_FILL"));
+    if (settings::get().wideCulling && !noFill && lines >= 200 && lines < 408 && display > 4.0 / 3.0 + 0.01) {
+        const double picture = 4.0 / 3.0 * 480.0 / double(lines);
+        // (the scene's camera: its aspect is the picture's; not the small render-to-texture ones)
+        if (display < picture && aspect > picture * 0.9 && aspect < picture * 1.1) open = picture / display * 1.02;
+        else if (static int m = 0; display < picture && m++ < 3)
+            logf("wide", "cinematic culling left as it is for a camera of aspect %.3f (picture %.3f)", aspect, picture);
+    }
+    if (open == 1.0) return f_7F3AA824_orig(c);
+    const u32 saved = rd32(camera + 0x70);
+    float tanY;
+    memcpy(&tanY, &saved, 4);
+    const float wider = float(tanY * open);
+    u32 w;
+    memcpy(&w, &wider, 4);
+    wr32(camera + 0x70, w);
+    f_7F3AA824_orig(c);
+    wr32(camera + 0x70, saved);
+    static int n = 0;
+    if (n++ < 3) logf("wide", "cinematic culling opened %.3fx vertically (%u lines, picture %.3f, display %.3f)", open, lines, 4.0 / 3.0 * 480.0 / lines, display);
+}
+
+// GXSetTexCoordGen2 (the SDK's, 0x7F6374AC) for a texture coordinate past GX_TEXCOORD7: the GameCube
+// has 8. With the wider camera (R2_WIDE_CULLING) the game's material setup gave some draws a 9th
+// (more projected shadows / light maps on them: the texgen allocator 0x7F3B55FC has no limit). The
+// SDK then indexed its 8-entry matrix-index jump table with 8 and jumped into whatever followed
+// it: memory corruption and a crash a few seconds later (a loading screen reading a garbage
+// pointer). The extra texgen is dropped (Aurora clamps the count to 8: patch 0037).
+// The skip through a movie ends it the way it ends by itself: the movie manager (the object at
+// r13-0x7AA0; +0x94 the playing stream, -1 when none, +0x89 set while stopping) marks a stream
+// that played out with its "ended" byte (+1), and whoever plays the movie - the mission's sequence
+// controller (0x7F5BBAA0) for Escape from Hoth's intro - waits on that, then stops the stream and
+// goes on. Movies play by the clock, so running the game faster left one as long as ever (51 s on
+// the Death Star). Calling the manager's Stop instead (0x7F3C3C08) closed the stream without
+// setting the byte: the mission waited on a black screen for good. Done from here - the movie's
+// own frame (hleFrame), so the game's code needs no new hook (a new hook regenerates all of it).
+// Found by the code-search agents.
+static void endSkippedMovie(u32 r13) {
+    const u32 mgr = rd32(r13 - 0x7AA0);
+    if (mgr < 0x7E000000u || mgr >= 0x81800000u || rd32(mgr + 0x94) == 0xFFFFFFFFu || rd8(mgr + 0x89) || rd8(mgr + 1)) return;
+    logf("skip", "movie marked ended (stream %d)", int(rd32(mgr + 0x94)));
+    wr8(mgr + 1, 1);
+}
+
+// A real-time cutscene (a scene object of class CSObjServices: the game object at r13-0x7F98, its
+// scene manager +4, the playing scene there; times in 24 fps frames, +0x1040 now, +0x103C its end)
+// ends by itself once its time reaches the end: the scene's update then runs every event up to
+// the end once more, fades and hands back to play, the same path as a scene that played out. The
+// skip moves the time there, so a long cutscene ends at once instead of running out (35 s for one
+// of Sam's); the game's own skip (A / Start) only works for scenes the save has seen, and drops the
+// events still to come. Scenes with their time frozen (+0x1154 bit 0x20000000) are left alone.
+// whether a real-time cutscene is playing, its time moving (for full-frame ones: hleFrame)
+static void noteScene(Ctx& c) {
+    static u32 lastTime = 0;
+    const u32 game = rd32(c.r[13] - 0x7F98);
+    u32 scene = 0;
+    if (game >= 0x7E000000u && game < 0x81800000u) scene = rd32(game + 4);
+    s_sceneSeen = 0;
+    if (scene >= 0x7E000000u && scene < 0x81800000u && rd32(scene + 0x1014) == 0x7F756630u) {
+        s_sceneSeen = scene;
+        s_sceneSeenFlags = rd32(scene + 0x1154);
+        s_sceneSeenTime = rd32(scene + 0x1040);
+    }
+    if (scene < 0x7E000000u || scene >= 0x81800000u || rd32(scene + 0x1014) != 0x7F756630u ||
+        (rd32(scene + 0x1154) & 0x20000000u)) {
+        s_sceneFrames = 0;
+        return;
+    }
+    const u32 t = rd32(scene + 0x1040);
+    if (t != lastTime) {
+        lastTime = t;
+        if (s_sceneLast != s_hleFrames) s_sceneFrames++;
+        s_sceneLast = s_hleFrames;
+    }
+}
+
+static void endSkippedCutscene(Ctx& c) {
+    const u32 game = rd32(c.r[13] - 0x7F98);
+    if (game < 0x7E000000u || game >= 0x81800000u) return;
+    const u32 scene = rd32(game + 4);
+    if (scene < 0x7E000000u || scene >= 0x81800000u || rd32(scene + 0x1014) != 0x7F756630u) return;
+    if (rd32(scene + 0x1154) & 0x20000000u) return;
+    const u32 now = rd32(scene + 0x1040), end = rd32(scene + 0x103C);
+    float fn, fe;
+    memcpy(&fn, &now, 4);
+    memcpy(&fe, &end, 4);
+    if (!(fe > fn)) return;
+    char name[32] = {};
+    for (int i = 0; i < 31; i++) {
+        const char ch = char(rd8(scene + 0x1070 + i));
+        if (!ch) break;
+        name[i] = ch >= 32 && ch < 127 ? ch : '?';
+    }
+    logf("skip", "cutscene %s (id %u) moved from frame %.0f to its end, %.0f", name, rd32(scene + 0x1068), fn, fe);
+    wr32(scene + 0x1040, end);
+}
+
+void hle_GXSetTexCoordGen2(Ctx& c) {
+    if (c.r[3] >= 8) {
+        static int logged = 0;
+        if (logged < 4) {
+            logged++;
+            logf("gx", "GXSetTexCoordGen2 for texcoord %u (the GameCube has 8): dropped (lr %08X)", c.r[3], c.lr);
+        }
+        return;
+    }
+    f_7F6374AC_orig(c);
+}
+
+// The aim reticles (the AT-ST's on Ralltiir and Dubrillion, item 13). TargetingHud (0x7F5B4298)
+// places each of its pieces with the HUD's 2D transform (set by 0x7F59E200 at 0x8009EEAC: the
+// NDC point, then the pixel scales) at a point it projected with the scene's camera, which
+// hle_ViewportAspect widened - so the point is right for the wide screen - and draws them with
+// HudElementDraw (0x7F59E2D4). As 4:3 2D Aurora pulled them toward the middle by 1 / k: the
+// AT-ST's reticle sat between the middle and where its shots went (at 1.9:1, 0.144 NDC from
+// the middle drawn at 0.10: gx_frame_125885 draw #8005). Its pieces are bracketed for the
+// bridge with the point (gfx/gx_bridge.cpp, projected2D): they keep their 4:3 shape around it
+// and it stays where the game put it. The rest of the HUD (drawn elsewhere) keeps its layout.
+// R2_NO_PROJECTED_SPRITES=1 turns this off too (A/B).
+constexpr u32 kTargetingHud = 0x7F5B4298u, kTargetingHudEnd = 0x7F5B59B0u;
+constexpr u32 kHudTransform = 0x8009EEACu;  // f32 x, y (NDC), x scale, y scale
+
+static void gatherBp(u32 v) {
+    wr8(0xCC008000, 0x61);
+    wr32(0xCC008000, v);
+}
+
+// a coordinate of the point as the bridge reads it: 24-bit fixed point, 20 fraction bits
+static u32 hudFixed(u32 bits) {
+    float f;
+    memcpy(&f, &bits, 4);
+    if (!std::isfinite(f)) f = 0.f;
+    const long v = std::lround(double(std::clamp(f, -7.9f, 7.9f)) * double(1 << 20));
+    return u32(v) & 0xFFFFFFu;
+}
+
+// Every other caller draws a piece of the HUD's 4:3 layout at its element's point (the radar's
+// ring, the weapon box, the shield ring, the wingman D-pad's highlight; mission-select panels).
+// Some pieces come with the transform in their position matrix (pixel units scaled 1/320 and
+// moved to the point) instead of in NDC. Aurora took those for projected sprites (the on-foot
+// lock-on reticle's rule, gfx/menu.cpp) and left their point where the 4:3 layout has it while
+// the rest of the HUD was drawn toward the middle by 1 / k: at 1.9:1 the D-pad's highlight
+// cross (Sam's gx_frame_18665 draws #7672-7677, x -0.86..-0.62 in 4:3, translation -0.9375)
+// was drawn at -0.89..-0.72, left of its arms and labels (NDC, drawn at -0.61..-0.33). They go
+// to Aurora as HUD 2D (gfx/gx_bridge.cpp, hud2D), laid out as the rest of the HUD, with the
+// side of the element's point (left or right of +-kHudSideX, else the middle) for HUD-edge
+// anchoring: every piece of an element then moves by the same offset.
+// R2_HUD_PIECES_AS_SPRITES=1: the old placement (A/B).
+constexpr float kHudSideX = 0.3f;
+
+void hle_HudElementDraw(Ctx& c) {
+    if (c.lr < kTargetingHud || c.lr >= kTargetingHudEnd) {
+        static const bool off = envFlag("R2_HUD_PIECES_AS_SPRITES");
+        if (off) return f_7F59E2D4_orig(c);
+        float x;
+        const u32 xb = rd32(kHudTransform);
+        memcpy(&x, &xb, 4);
+        const u32 side = x < -kHudSideX ? 1 : x > kHudSideX ? 2 : 3;
+        gatherBp(0x7E5C5241 | (side << 1));
+        f_7F59E2D4_orig(c);
+        gatherBp(0x7E5C5240);
+        return;
+    }
+    static const bool off = envFlag("R2_NO_PROJECTED_SPRITES");
+    if (off) return f_7F59E2D4_orig(c);
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        logf("wide", "aim reticle kept at its projected point (from %08X)", c.lr);
+    }
+    gatherBp(0x7E5C5231);
+    gatherBp(0x7E000000u | hudFixed(rd32(kHudTransform)));
+    gatherBp(0x7E000000u | hudFixed(rd32(kHudTransform + 4)));
+    f_7F59E2D4_orig(c);
+    gatherBp(0x7E5C5230);
+}
+
+// The HUD's 4:3 panels (0x7F59DC2C: radar, weapon box, shield ring, wingman D-pad) draw their
+// flashes - over the ring, the weapon box and the radar, the D-pad's highlight - as additive
+// quads under the identity orthographic projection, laid out for 4:3 like the pieces under them.
+// Other craft's engine glows are additive identity-orthographic quads too, but drawn with the
+// scene at points the game projected with its widened camera, where Aurora's screen-position
+// sprites (0013) keep their centres. 8720d6a sent every such quad as HUD 2D, which drew the
+// wingmen's glows toward the middle at 1.9:1, off their nozzles (Sam's Yavin gx_frame_3845:
+// draws #6666-6681, one/one blending, x up to 1.30). The panels bracket their draws for the
+// bridge (gfx/gx_bridge.cpp, hud2D): only additive quads inside go to Aurora as HUD 2D.
+void hle_HudPanels(Ctx& c) {
+    gatherBp(0x7E5C5251);
+    f_7F59DC2C_orig(c);
+    gatherBp(0x7E5C5250);
+}
+// --- Passcodes ---------------------------------------------------------------------------------
+// Options > Passcodes (0x7F5DB1C8, the screen's update): the 8 characters, zero-padded to 1 KiB,
+// go through SHA-1 1000 times (0x7F3F1180; each digest written back into the buffer after the
+// code, wrapping) and the result is looked up in a table of 52 digests at 0x7F683DB4 (the same
+// scheme as Rogue Leader's; every code below checked against it). A two-part code's first half
+// only remembers its index (+0x32B0 of the screen's data); the second half, or a one-part code,
+// calls SetCheat (0x7F319598: progress block r3 = 0x7F824EA8, cheat r4, on r5). That sets bit
+// r4 & 7 of byte r4 >> 3 in the block's cheat bits (+0x2AE8, 39 of them; GetCheat 0x7F31957C)
+// and, for a cheat the game keeps (0x7F319620: all but 5, 9, 10, 17 and 30), +0 = 1: the
+// progress block is saved to the memory card. Loading a save (0x7F316454, the loop at
+// 0x7F3164F0) sets the kept bits from the card and clears the rest, so with the codes infinite
+// lives, black and white and Rudy's car last until the game is reset (Red Three's record puts
+// them back: below). Some bits the game also sets itself (the arcade
+// games and special features, earned by medals: 0x7F317140).
+// The menu's rows set and clear the same bits and +0 as SetCheat does, from hleFrame (the
+// guest's retrace) and only while both pages of the block are in the game's page table, so
+// they end up in the game's save as if the codes had been entered.
+namespace {
+constexpr u32 kProgress = 0x7F824EA8u, kCheatBits = kProgress + 0x2AE8u;
+struct Unlock {
+    const char* name;
+    const char* help;
+    int cheat;  // SetCheat's number
+};
+// One list in alphabetical order of the names (the menu shows the rows as they are here), named
+// after what each unlocks. Every code of the game's table is here but one: entries 8 and 9 (a
+// two-part code) set cheat 4, which only swaps the level "Training" for "Training2"; it is left
+// out until that level has been seen to load.
+const Unlock kUnlocks[] = {
+    {"Ace Mode", "Ace Mode in Options > Special Features: the game at its hardest (YNMSFY?P, then YOUDAMAN).", 8},
+    {"All co-op missions (level select in co-op)", "Every co-op mission is open (SWGRCQPL, then UCHEATED).", 20},
+    {"All missions (regular and bonus)", "Every regular and bonus mission is open (EEQQ?YPL, then CHE!ATER).", 19},
+    {"All ships in versus", "Every craft in the versus modes (W!WSTPQB, then FREEPLAY).", 21},
+    {"All single-player regular missions", "Every regular mission is open (HYWSC!WS, then NONGAMER).", 18},
+    {"Art gallery", "The Art Gallery in Options > Special Features (!KOOLART).", 6},
+    {"Asteroid Field (co-op)", "The co-op mission Asteroid Field (RWALPIGC, then NOWAYOUT).", 32},
+    {"Beggar's Canyon race (T-16 Skyhopper)", "The Beggar's Canyon race in the T-16 Skyhopper (FRLL!CSF, then "
+     "FARMBOY?).", 38},
+    {"Black and white", "The whole game in black and white (NOCOLOR?). The game does not save it; Red Three puts it "
+     "back at each start until it is switched off here.", 10},
+    {"Co-op Endurance", "The co-op mission Endurance (WPX?FGC!, then EXCERSIZ).", 33},
+    {"Credits", "The end credits in Options > Special Features (LOOKMOM!).", 0},
+    {"Death Star Escape (co-op)", "The co-op mission Death Star Escape (YFCEDFRH, then DSAGAIN?).", 31},
+    {"Developer commentary", "The developers' commentary in Options > Special Features (no passcode for it is known).",
+     3},
+    {"Documentary", "The documentary (the making of the game) in Options > Special Features (THEDUDES).", 1},
+    {"Empire Strikes Back arcade", "The Empire Strikes Back arcade game (!H!F?HXS, then KOOLSTUF).", 12},
+    {"Infinite lives", "Losing a ship costs no life (IIOUAOYE, then WIMPIAM!). The game does not save it; Red Three "
+     "puts it back at each start until it is switched off here.", 17},
+    {"Jedi starfighter", "The Jedi starfighter in the hangar (BBGMYWSX, then JEDIWHO?).", 23},
+    {"Millennium Falcon", "The Millennium Falcon in the hangar (QZCRPTG!, then HANSRIDE).", 24},
+    {"Music hall", "The Music Hall in Options > Special Features (HARKHARK).", 7},
+    {"Naboo starfighter", "The Naboo starfighter in the hangar (RTWCVBSH, then BFNAGAIN).", 22},
+    {"Return of the Jedi arcade", "The Return of the Jedi arcade game (!?ATH!RD, then GAME?YES).", 13},
+    {"Rudy's car (\"Buick\")", "Rudy's car, a Buick Electra, in the hangar (AXCBPRHK, then WHATTHE?). The game does "
+     "not save it; Red Three puts it back at each start until it is switched off here.", 30},
+    {"Slave I", "Boba Fett's Slave I in the hangar (TGBCWLPN, then ZZBOUNTY).", 25},
+    {"Star Wars arcade", "The original Star Wars arcade game (RTJPFC!G, then TIMEWARP).", 11},
+    {"TIE Advanced (co-op)", "The TIE Advanced in the co-op hangar (VDX?WK!H, then ANOKSHIP).", 27},
+    {"TIE Bomber", "The TIE Bomber in the hangar (JASDJWFA, then !DABOMB!).", 29},
+    {"TIE Fighter (co-op)", "The TIE Fighter in the co-op hangar (MCKEMAKD, then ONESHOT!).", 26},
+    {"TIE Hunter", "The TIE Hunter in the hangar (FRRVBMJK, then LOOKOUT!).", 28},
+};
+constexpr int kCount = int(sizeof kUnlocks / sizeof kUnlocks[0]);
+constexpr int kBytes = 5;  // cheats 0..38
+// 0x7F319620: the cheats SetCheat does not mark for saving
+bool cheatKept(int n) { return n != 5 && n != 9 && n != 10 && n != 17 && n != 30; }
+std::atomic<u64> s_bitsSeen{0};  // the cheat bits as hleFrame last read them
+std::atomic<bool> s_bitsKnown{false};
+std::atomic<u64> s_setBits{0}, s_clearBits{0};  // asked for by the menu, not applied yet
+// The record in the settings (passcodes / passcodes_set): the launcher's rows show and change it
+// before the game has loaded its save, and it goes into the game's bits when the save loads
+// (0x7F316454, called through a table: hle_ProgressLoad) and at the first frame the block is there
+// (a new card, no save). The game's bits come back into the record once they are its own: after
+// a save has loaded, or when the record already decides every bit. Before that the bits are the
+// block's empty start, and taking them would switch off everything the save holds (a row
+// switched in the game's menu then goes into the record alone).
+// Only the rows' bits: the ones the game earns itself (medals) stay its own.
+u64 rowBits() {
+    u64 m = 0;
+    for (const Unlock& u : kUnlocks) m |= u64(1) << u.cheat;
+    return m;
+}
+const u64 kRowBits = rowBits();
+bool s_recordApplied = false;  // (the game's thread only)
+bool s_saveLoaded = false;
+std::atomic<bool> s_saveLoading{false}, s_applyRecord{false};
+}  // namespace
+
+namespace unlocks {
+int count() { return kCount; }
+const char* section(int) { return nullptr; }
+const char* name(int i) { return i >= 0 && i < kCount ? kUnlocks[i].name : ""; }
+const char* help(int i) { return i >= 0 && i < kCount ? kUnlocks[i].help : ""; }
+int state(int i) {
+    if (i < 0 || i >= kCount || !s_bitsKnown.load(std::memory_order_relaxed)) return -1;
+    return (s_bitsSeen.load(std::memory_order_relaxed) >> kUnlocks[i].cheat) & 1;
+}
+int recorded(int i) {
+    if (i < 0 || i >= kCount) return -1;
+    const settings::Settings& s = settings::get();
+    return int((s.passcodes & s.passcodesSet) >> kUnlocks[i].cheat) & 1;
+}
+void record(int i, bool on) {
+    if (i < 0 || i >= kCount) return;
+    settings::Settings& s = settings::get();
+    const u64 m = u64(1) << kUnlocks[i].cheat;
+    s.passcodesSet |= m;
+    s.passcodes = on ? s.passcodes | m : s.passcodes & ~m;
+}
+void set(int i, bool on) {
+    if (i < 0 || i >= kCount) return;
+    const u64 m = u64(1) << kUnlocks[i].cheat;
+    (on ? s_setBits : s_clearBits).fetch_or(m);
+    (on ? s_clearBits : s_setBits).fetch_and(~m);
+    // shown at once (the next frame confirms it)
+    s_bitsSeen.store(on ? s_bitsSeen.load() | m : s_bitsSeen.load() & ~m);
+    // the record takes this row at once: before the save has loaded the rest of the block is
+    // not the save's yet, and taking it all would switch off what the save holds
+    record(i, on);
+    settings::save();
+}
+}  // namespace unlocks
+
+// From hleFrame: the menu's changes go in, the bits come out.
+static void unlocksFrame() {
+    // R2_UNLOCKS=<seconds>:all or <seconds>:<row numbers> (comma-separated, from 0): switched on
+    // that long after the start (tests of the menu's rows; the game loads its save from the card
+    // at boot, over anything set before)
+    static const char* env = getenv("R2_UNLOCKS");
+    static const u64 envStart = tbNow();
+    if (env && double(tbNow() - envStart) / double(kTbClock) >= atof(env)) {
+        const char* list = strchr(env, ':') ? strchr(env, ':') + 1 : env;
+        const std::string l = std::string(",") + list + ",";
+        for (int i = 0; i < kCount; i++)
+            if (!strcmp(list, "all") || l.find("," + std::to_string(i) + ",") != std::string::npos) unlocks::set(i, true);
+        env = nullptr;
+    }
+    // (the block is bss in the game's virtual memory: a page not mapped now waits for a later frame
+    // rather than taking the game's page fault from the retrace)
+    if (!vmMapped(kProgress) || !vmMapped(kCheatBits)) return;
+    if (s_saveLoading.load()) return;  // (a retrace in the middle of the save's load: its bits half set)
+    u64 bits = 0;
+    for (int b = 0; b < kBytes; b++) bits |= u64(rd8(kCheatBits + u32(b))) << (8 * b);
+    u64 on = s_setBits.exchange(0), off = s_clearBits.exchange(0);
+    settings::Settings& st = settings::get();
+    // (before a save has loaded, the game empties the block at boot after the first frames: the
+    // record goes in again, also for a new card that has no save to load)
+    const bool emptied = !s_saveLoaded && !(bits & kRowBits) && (st.passcodes & st.passcodesSet & kRowBits);
+    if (!s_recordApplied || s_applyRecord.exchange(false) || emptied) {
+        s_recordApplied = true;
+        const u64 want = st.passcodesSet & kRowBits;
+        if (want) logf("unlock", "the recorded passcodes go in: %010llX of %010llX", (unsigned long long)(st.passcodes & want),
+                       (unsigned long long)want);
+        // (the menu's changes since stay on top)
+        on |= st.passcodes & want & ~off;
+        off |= ~st.passcodes & want & ~on;
+    }
+    const u64 nb = (bits | on) & ~off;
+    if (nb != bits) {
+        bool kept = false;
+        for (int b = 0; b < kBytes; b++)
+            if (u8(nb >> (8 * b)) != u8(bits >> (8 * b))) wr8(kCheatBits + u32(b), u8(nb >> (8 * b)));
+        for (const Unlock& u : kUnlocks)
+            if (((bits ^ nb) >> u.cheat) & 1) {
+                if (cheatKept(u.cheat)) kept = true;
+                logf("unlock", "%s %s%s", u.name, (nb >> u.cheat) & 1 ? "on" : "off",
+                     cheatKept(u.cheat) ? " (kept in the game's save)" : " (not in the game's save: Red Three keeps it)");
+            }
+        if (kept) wr32(kProgress, 1);  // as SetCheat does: the game saves the block
+        bits = nb;
+    }
+    static u64 lastLogged = ~u64(0);
+    if (bits != lastLogged) {
+        logf("unlock", "cheat bits %010llX", (unsigned long long)bits);
+        lastLogged = bits;
+    }
+    s_bitsSeen.store(bits, std::memory_order_relaxed);
+    s_bitsKnown.store(true, std::memory_order_relaxed);
+    // the record follows the game's bits once they are the game's own
+    if ((s_saveLoaded || (st.passcodesSet & kRowBits) == kRowBits) &&
+        ((st.passcodes ^ bits) & kRowBits || (st.passcodesSet & kRowBits) != kRowBits)) {
+        st.passcodes = bits & kRowBits;
+        st.passcodesSet = kRowBits;
+        logf("unlock", "the record follows the game: %010llX", (unsigned long long)st.passcodes);
+        settings::save();
+    }
+}
+
+// The progress block's load from the save (0x7F316454, from 0x7F3ECD34 at boot with r4 the
+// block): it sets the kept cheat bits from the card and clears the rest, so the record goes in
+// again after it.
+static void hle_ProgressLoad(Ctx& c) {
+    s_saveLoading = true;
+    f_7F316454(c);
+    s_saveLoaded = true;
+    s_applyRecord = true;
+    s_saveLoading = false;
+    logf("unlock", "the game loaded its save");
+}
+
+// The Jedi starfighter and co-op Raid on Bespin. BuildHangar (0x7F334490, at a mission's load)
+// fills three craft lists (bytes, 50 ends each): shown 0x7F66CE44, flyable 0x7F66CE88 and offered
+// 0x7F66CECC, and keeps the two players' craft from its mission table at r13 - 0x5C98 / - 0x5C94
+// (50: one player). The mission's own craft go in all three (0x7F335330). A co-op hangar
+// (0x7F3340F0) puts the passcode craft (CraftAvail 0x7F3181DC) only in shown and offered
+// (0x7F335484) until the mission has been completed once (0x7F318C14), when its extra-craft table
+// (0x7F746F6A) adds them as flyable too. In the hangar a craft object can share its bay with
+// another (its +0x54 link): the object stays hidden while the linked craft is on the shown list
+// (0x7F28E3C4). The Jedi starfighter (craft 28, cheat 23) shares the bay of the second A-wing,
+// and Raid on Bespin (mission 0x20) has both players in A-wings, so with the passcode entered
+// before that mission was completed player 2's A-wing was hidden behind a Jedi starfighter that
+// could not be flown, and the mission could not be started. In a co-op hangar a Jedi starfighter
+// on the shown list is now flyable at once, as the game makes it once the mission has been
+// completed: player 2 flies it in place of the A-wing the first time. With the passcode off (the
+// Cheats tab) the bay holds the A-wing again. The save and the single-player hangars are not
+// touched.
+static void hangarFrame() {
+    constexpr u32 kShown = 0x7F66CE44u, kFlyable = 0x7F66CE88u, kOffered = 0x7F66CECCu;
+    constexpr u32 kPlayer2Craft = 0x800A88A0u - 0x5C94u;  // (r13 is 0x800A88A0)
+    constexpr u8 kJedi = 28, kEnd = 50;
+    constexpr u32 kMax = 64;  // (each list has 68 bytes, the next one's start)
+    if (!vmMapped(kShown)) return;  // (the three lists share a page)
+    struct List {
+        u8 v[kMax];
+        u32 n;
+        bool has(u8 craft) const { return std::find(v, v + n, craft) != v + n; }
+    };
+    auto read = [](u32 at) {
+        List l{};
+        while (l.n < kMax && (l.v[l.n] = rd8(at + l.n)) != kEnd) l.n++;
+        return l;
+    };
+    const List shown = read(kShown), flyable = read(kFlyable), offered = read(kOffered);
+    const u32 player2 = rd32(kPlayer2Craft);
+    // (each new set of lists in the log: a mission's hangar, for checking a report)
+    std::string lists;
+    for (const List* l : {&shown, &flyable, &offered}) {
+        lists += l == &shown ? "shown" : l == &flyable ? ", flyable" : ", offered";
+        for (u32 i = 0; i < l->n; i++) lists += " " + std::to_string(l->v[i]);
+    }
+    lists += ", player 2 craft " + std::to_string(player2);
+    static std::string lastLists;
+    const bool settled = lists == lastLists;  // (unchanged since the last retrace: BuildHangar is done)
+    if (!settled) {
+        lastLists = lists;
+        logf("craft", "hangar craft: %s", lists.c_str());
+        return;
+    }
+    if (player2 == kEnd || !shown.has(kJedi) || flyable.has(kJedi) || flyable.n + 1 >= kMax) return;
+    wr8(kFlyable + flyable.n, kJedi);
+    wr8(kFlyable + flyable.n + 1, kEnd);
+    logf("craft", "co-op hangar: the Jedi starfighter is flyable here now (in place of the A-wing that shares its bay)");
+}
+
+// The loader's compressed streams (0x7F3E7E6C reads one: zlib inflate over 32 KiB chunks read
+// from the disc through the game's I/O thread). The chunk read that starts a stream (0x7F3E7D18,
+// called from 0x7F3E832C, and from 0x7F3E7BC0 when a stream leaves its prefetched blocks) is
+// issued without the stream's lock and counted only after the request is queued: read so far
+// +0x28, issued +0x34, outstanding +0x38. If the read completes before that, the I/O thread's
+// callback (0x7F3E80A0 -> 0x7F3E80E4) comes in between and preempts the loader: it then sees
+// nothing outstanding and nothing read, queues the read again into the same chunk, and the
+// stream is handed twice its length. On a GameCube the drive takes milliseconds, far longer than
+// the loader's next few instructions; here a fast-loading read completes in about 0.1 ms of host
+// time, and anything the host does in between (an interrupt, a frame) can be longer. Sam's
+// freeze of November 26 (14:58 log, item 40): a 0x3444-byte stream read twice (+0x28 0x6888,
+// +0x34 2), inflate found no zlib header (the second read was landing on the chunk) and the
+// loader, which never checks inflate's result, looped at priority 13 for good, above the game
+// thread. Such a completion (nothing outstanding yet) now leaves the next read alone: the stop
+// flag (+0x40) is held for the callback, and the loader queues the next chunk itself when it
+// releases this one (0x7F3E7C40), as it does for every later chunk.
+static u32 s_streamRaces = 0;
+static void hle_StreamReadDone(Ctx& c) {
+    const u32 status = c.r[3], id = c.r[4], lr = c.lr, sp = c.r[1];
+    u32 stream = 0;
+    if (status == 0) {  // the stream, as the callback looks it up (0x7F2064BC: the I/O request's record)
+        c.r[1] = sp - 0x40;
+        wr32(c.r[1], sp);
+        c.r[3] = id;
+        c.r[4] = c.r[1] + 8;
+        c.lr = 0x7F3E80C0u;
+        f_7F2064BC(c);
+        if (c.r[3]) stream = rd32(c.r[1] + 8);
+        c.r[1] = sp;
+    }
+    // The flag holds a value of our own and is cleared afterwards only if it still does: the
+    // callback can wait on the stream's lock, and a stream closed meanwhile (0x7F3E854C sets the
+    // flag to 1, waits until nothing is outstanding, then frees its buffers) must stay stopped.
+    // Cleared unconditionally, its loader could go on reading into buffers being freed.
+    constexpr u32 kOurStop = 0x52335354u;  // "R3ST"
+    const bool early = stream && s32(rd32(stream + 0x38)) <= 0 && rd32(stream + 0x40) == 0;
+    if (early) {
+        wr32(stream + 0x40, kOurStop);
+        if (s_streamRaces++ < 20) logf("game", "stream %08X: a read finished before the loader counted it (next read left to the loader)", stream);
+    }
+    c.r[3] = status;
+    c.r[4] = id;
+    c.lr = lr;
+    f_7F3E80A0(c);
+    if (early && rd32(stream + 0x40) == kOurStop) wr32(stream + 0x40, 0);
+}
+
+void hleInit() {
+    replaceFn(0x7F3E80A0u, hle_StreamReadDone);
+    replaceFn(0x7F316454u, hle_ProgressLoad);
+}
+
+void hleSaveState(state::Writer& w) { w.section("HLE "); }
+void hleLoadState(state::Reader& r) { r.section("HLE "); }
+void hleAfterLoad() {}
+
+}  // namespace rt

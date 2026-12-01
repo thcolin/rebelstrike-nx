@@ -1,0 +1,18 @@
+# Game data never goes in the repo: users bring their own disc.
+*.rvz
+*.iso
+*.gcm
+*.ciso
+*.dol
+orig/
+# Build output and generated (recompiled) code
+build/
+gen/
+# Local tool binaries
+.tools/
+__pycache__/
+*.pyc
+saves/
+red_two.log
+# The exe icon is the user's own image (res/icon.ico, built in when present)
+res/icon.ico
