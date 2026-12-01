@@ -4734,7 +4734,7 @@ bool init(int argc, char** argv, std::string& disc, const std::string& discNote)
 // step builds on. switch/deko replaces the headless surface with a deko3d one (§C.10).
 bool switchInit() {
     AuroraConfig cfg{};
-    cfg.appName = "RL-NX";
+    cfg.appName = game::kGame.app;
     // RL-NX: SD layout (2026-11-26) - the folder root holds only the NRO and the disc; Aurora's user files
     // (input.json, imgui.ini) live in config/ and its caches (dawn_cache.db, pipeline_cache.db) in cache/aurora/.
     cfg.userPath = RL_NX_SD_ROOT "/config/";
