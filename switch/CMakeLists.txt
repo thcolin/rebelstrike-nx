@@ -15,6 +15,26 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 get_filename_component(_repo "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(RL_ROOT "${_repo}")
 
+# Red Three: the game, as for the desktop build (CMakeLists.txt, R2_GAME). Defaults to the one the
+# code in build-switch/gen was generated for (switch/tools/gen-game.sh writes gen/GAME).
+set(_r2_game_default GLRE64)
+if(EXISTS "${RL_ROOT}/build-switch/gen/GAME")
+  file(STRINGS "${RL_ROOT}/build-switch/gen/GAME" _r2_game_default LIMIT_COUNT 1)
+endif()
+set(R2_GAME "${_r2_game_default}" CACHE STRING "disc ID of the game: GLRE64 (Rebel Strike) or GSWE64 (Rogue Leader)")
+string(TOLOWER "${R2_GAME}" _r2_game_lc)
+if(R2_GAME STREQUAL "GLRE64")
+  set(RL_NX_APP "RebelStrike-NX")
+  set(RL_NX_APP_UPPER "REBELSTRIKE-NX")
+  set(RL_NX_TITLE "Rebel Strike")
+else()
+  set(RL_NX_APP "RogueLeader-NX")
+  set(RL_NX_APP_UPPER "ROGUELEADER-NX")
+  set(RL_NX_TITLE "Rogue Leader")
+endif()
+add_compile_definitions("R2_GAME_ID=\"${R2_GAME}\"" "R2_GAME_${R2_GAME}=1")
+message(STATUS "Red Three Switch: ${R2_GAME}, sdmc:/switch/${RL_NX_APP}")
+
 # RL-NX: RL_NX_WATCH_BUILD=1 (switch/build.sh forwards it; OFF on every ordinary build, so the watch is
 # built out again) compiles the guest store watch into the Switch build. ctx.h RT_WATCHING is false there by
 # default - every guest store would carry a load and a branch - which also disables R2_WATCH and
@@ -69,7 +89,8 @@ set_target_properties(rl_turbojpeg PROPERTIES IMPORTED_LOCATION "${DEVKITPRO}/po
 # which would silently break rt_setjmp (docs/SWITCH_PORT.md §C.3).
 file(GLOB RL_GEN_SOURCES CONFIGURE_DEPENDS
   "${RL_ROOT}/build-switch/gen/code_*.cpp"
-  "${RL_ROOT}/build-switch/gen/table.cpp")
+  "${RL_ROOT}/build-switch/gen/table.cpp"
+  "${RL_ROOT}/build-switch/gen/extra.cpp")  # Red Three: the code from the game's resources (--extra)
 if(NOT RL_GEN_SOURCES)
   message(FATAL_ERROR "No generated game code: run switch/tools/port-census.sh (or build-switch/host/r2recomp.exe) first")
 endif()
@@ -151,6 +172,13 @@ file(GLOB RL_RUNTIME_SOURCES CONFIGURE_DEPENDS
 foreach(_p IN LISTS RL_RUNTIME_PARKED)
   list(REMOVE_ITEM RL_RUNTIME_SOURCES "${RL_ROOT}/src/runtime/${_p}")
 endforeach()
+# Red Three: the other game's hooks, and Rogue Leader's matrix and .movie natives (config/GSWE64/hooks.txt)
+file(GLOB _r2_hle_games "${RL_ROOT}/src/runtime/hle_game_*.cpp")
+list(REMOVE_ITEM RL_RUNTIME_SOURCES ${_r2_hle_games})
+list(APPEND RL_RUNTIME_SOURCES "${RL_ROOT}/src/runtime/hle_game_${_r2_game_lc}.cpp")
+if(NOT R2_GAME STREQUAL "GSWE64")
+  list(REMOVE_ITEM RL_RUNTIME_SOURCES "${RL_ROOT}/src/runtime/hle_mtx.cpp" "${RL_ROOT}/src/runtime/hle_movie.cpp")
+endif()
 list(APPEND RL_RUNTIME_SOURCES "${RL_ROOT}/src/common/disc_image.cpp")
 
 add_library(runtime STATIC ${RL_RUNTIME_SOURCES})
@@ -238,7 +266,7 @@ target_link_options(rl-nx PRIVATE
 set(CMAKE_CXX_STANDARD_LIBRARIES "-Wl,--start-group ${MELEE_GFX_LINK_LIBS} -lstdc++ -lnx -lm -lz -Wl,--end-group" CACHE STRING "" FORCE)
 
 set_target_properties(rl-nx PROPERTIES OUTPUT_NAME RL-NX)
-nx_generate_nacp(RL-NX.nacp NAME "Rogue Leader" AUTHOR "digdat0" VERSION "${PROJECT_VERSION}")
+nx_generate_nacp(RL-NX.nacp NAME "${RL_NX_TITLE}" AUTHOR "Red Three, RogueLeaderNX" VERSION "${PROJECT_VERSION}")
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/icon.jpg")
   nx_create_nro(rl-nx NACP RL-NX.nacp ICON "${CMAKE_CURRENT_LIST_DIR}/icon.jpg")
 else()

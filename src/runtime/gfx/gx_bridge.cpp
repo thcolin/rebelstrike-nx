@@ -723,7 +723,7 @@ void bridgeShutdown() {
 std::atomic<int> s_hdWant{-1}, s_hdLimitWant{-1};
 bool s_hdOn = false, s_hdLimit = true;
 aurora::texture::ReplacementGroup s_hdGroup;
-constexpr const char* kHdDir = "sdmc:/switch/RogueLeader-NX/mods/hd";
+constexpr const char* kHdDir = RL_NX_SD_ROOT "/mods/hd";
 void hdApply(bool on) {
     if (s_hdOn) {
         aurora::texture::unregister_replacements(s_hdGroup);
@@ -4737,8 +4737,8 @@ bool switchInit() {
     cfg.appName = "RL-NX";
     // RL-NX: SD layout (2026-11-26) - the folder root holds only the NRO and the disc; Aurora's user files
     // (input.json, imgui.ini) live in config/ and its caches (dawn_cache.db, pipeline_cache.db) in cache/aurora/.
-    cfg.userPath = "sdmc:/switch/RogueLeader-NX/config/";
-    cfg.cachePath = "sdmc:/switch/RogueLeader-NX/cache/aurora/";
+    cfg.userPath = RL_NX_SD_ROOT "/config/";
+    cfg.cachePath = RL_NX_SD_ROOT "/cache/aurora/";
     cfg.desiredBackend = BACKEND_AUTO;
     cfg.msaa = 1;
     cfg.vsync = false;

@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 #include <sys/stat.h>  // RL-NX: mkdir for cache/
+#include "game.h"  // RL_NX_SD_ROOT
 
 // Foxhollow's logger, and its request to leave the main loop cleanly (saves settings, shuts the GPU down).
 extern "C" void pc_log_line(const char* fmt, ...);
@@ -37,15 +38,20 @@ extern "C" int rlnxRelaunchRequested(void) { return g_quitGo ? 1 : 0; }
 
 namespace {
 
+// Red Three: RogueLeaderNX publishes Rogue Leader builds only; Rebel Strike has no release to update from.
+#if defined(R2_GAME_GLRE64)
+constexpr const char* kLatestUrl = nullptr;
+#else
 constexpr const char* kLatestUrl = "https://api.github.com/repos/digdat0/RogueLeaderNX/releases/latest";
-constexpr const char* kAssetName = "RogueLeader-NX.nro";
-constexpr const char* kAppDir = "sdmc:/switch/RogueLeader-NX/";
+#endif
+constexpr const char* kAssetName = RL_NX_APP ".nro";
+constexpr const char* kAppDir = RL_NX_SD_ROOT "/";
 // The download goes to cache/ so the app folder only ever holds the NRO, the disc image and folders.
 // kOldPath keeps the replaced NRO until the next start, when rlUpdaterApplyPending deletes it.
-constexpr const char* kPartPath = "sdmc:/switch/RogueLeader-NX/cache/update.nro";
-constexpr const char* kOldPath = "sdmc:/switch/RogueLeader-NX/cache/previous.nro";
-constexpr const char* kTokenPath = "sdmc:/switch/RogueLeader-NX/config/github_token";
-constexpr const char* kDefaultNro = "sdmc:/switch/RogueLeader-NX/RogueLeader-NX.nro";
+constexpr const char* kPartPath = RL_NX_SD_ROOT "/cache/update.nro";
+constexpr const char* kOldPath = RL_NX_SD_ROOT "/cache/previous.nro";
+constexpr const char* kTokenPath = RL_NX_SD_ROOT "/config/github_token";
+constexpr const char* kDefaultNro = RL_NX_SD_ROOT "/" RL_NX_APP ".nro";
 
 // Updater state machine (see the top of the file). g_state is read by the menu thread and written by the
 // worker thread, so it and the progress percentage are atomics; g_message is guarded by g_mutex.
@@ -194,6 +200,11 @@ bool newer(const std::string& latest, const std::string& current) {
 // Worker thread for "check": fetches the latest release, keeps its RL-NX.nro asset, and decides between
 // up to date, available, or failed.
 void check_worker() {
+    if (!kLatestUrl) {
+        set_state(kFailed, "No releases for this game");
+        g_busy.store(false);
+        return;
+    }
     if (!net_init()) {
         set_state(kFailed, "No network");
         g_busy.store(false);
@@ -338,7 +349,7 @@ bool download_one(const Asset& asset, std::string* why) {
 
 // Worker thread for "download": copies the asset list under the lock, then downloads each asset.
 void download_worker() {
-    mkdir("sdmc:/switch/RogueLeader-NX/cache", 0777);  // RL-NX: the download goes to cache/update.nro
+    mkdir(RL_NX_SD_ROOT "/cache", 0777);  // RL-NX: the download goes to cache/update.nro
     std::vector<Asset> assets;
     std::string tag;
     {
@@ -483,7 +494,7 @@ extern "C" void rlUpdaterActivate(void) {
         std::thread(download_worker).detach();
     } else if (state == kReady) {
         if (!install()) {
-            set_state(kFailed, "Could not replace RogueLeader-NX.nro");
+            set_state(kFailed, "Could not replace " RL_NX_APP ".nro");
             return;
         }
         // Ask hbloader to start the new NRO when this one exits. Without that support (some loaders) the

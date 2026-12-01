@@ -9,6 +9,16 @@
 #define R2_GAME_ID "GSWE64"
 #endif
 
+// The Switch build's folder on the SD card, sdmc:/switch/<RL_NX_APP>/, and the NRO's name
+#if defined(R2_GAME_GLRE64)
+#define RL_NX_APP "RebelStrike-NX"
+#define RL_NX_APP_UPPER "REBELSTRIKE-NX"
+#else
+#define RL_NX_APP "RogueLeader-NX"
+#define RL_NX_APP_UPPER "ROGUELEADER-NX"
+#endif
+#define RL_NX_SD_ROOT "sdmc:/switch/" RL_NX_APP
+
 namespace rt::game {
 
 struct Profile {

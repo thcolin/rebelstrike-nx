@@ -6,7 +6,11 @@
 // the boot path is real (disc, log, frame hook), and the parts whose Switch version is a later step
 // are here as small, honest placeholders rather than silence at link time. Each placeholder names
 // what replaces it.
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdarg>
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -30,6 +34,7 @@ extern "C" void rlProfSetEnabled(int on);
 #include "runtime.h"
 #include "savestate.h"     // rt::state::g_pending, service, scriptTick
 #include "settings.h"      // rt::settings::Settings
+#include "game.h"  // RL_NX_SD_ROOT
 
 namespace rt {
 
@@ -117,6 +122,7 @@ void viFrameHook() {
     }();
     (void)s_profApplied;
     gfx::vblank();  // the per-frame tick: input poll, window events (gx_bridge.cpp)
+    hleFrame();     // Red Three: the game hooks' per-frame work (main.cpp viFrameHook)
     ++s_frames;
     meterFrame(s_frames);  // RL-NX: R2_STATE_HASH=<frame>[,...] - the differential harness's probe
     if (s_frames % 120 == 0) {
@@ -197,7 +203,7 @@ settings::Settings& settings::get() {
 
 // --- files ---------------------------------------------------------------------------------
 // Everything the port writes lives in its folder on the SD card (logs/, saves/, textures/).
-std::string mods::userDir() { return "sdmc:/switch/RogueLeader-NX/"; }
+std::string mods::userDir() { return RL_NX_SD_ROOT "/"; }
 
 // --- save states ----------------------------------------------------------------------------
 // No save states on the Switch yet (docs/SWITCH_PORT.md §B: not required for the first version).
@@ -217,7 +223,31 @@ void frame() {}
 // --- widescreen helpers (gfx/menu.cpp) ------------------------------------------------------
 // The menu owns the widescreen settings; with no menu, the game runs at its native aspect.
 namespace gfx {
-void noteWidenedAspect(float) {}  // (the menu's widescreen settings; see gx_bridge.h)
+// Red Three: the aspects the game's cameras were widened to (gfx/menu.cpp on the PC). The GX bridge
+// sends the list to Aurora in order with the draws whenever its generation changes.
+static std::mutex s_widenedMutex;
+static float s_widenedList[8] = {};
+static u32 s_widenedCount = 0, s_widenedNext = 0;
+static std::atomic<u32> s_widenedGen{0};
+u32 widenedAspects(float* out, u32& count) {
+    std::lock_guard lock(s_widenedMutex);
+    count = s_widenedCount;
+    for (u32 i = 0; i < s_widenedCount; i++) out[i] = s_widenedList[i];
+    return s_widenedGen.load(std::memory_order_relaxed);
+}
+u32 widenedAspectsGen() { return s_widenedGen.load(std::memory_order_relaxed); }
+void noteWidenedAspect(float aspect, bool) {
+    {
+        std::lock_guard lock(s_widenedMutex);
+        for (u32 i = 0; i < s_widenedCount; i++)
+            if (std::abs(s_widenedList[i] - aspect) < 0.0005f) return;
+        s_widenedList[s_widenedNext] = aspect;
+        s_widenedNext = (s_widenedNext + 1) % 8;
+        s_widenedCount = std::min<u32>(s_widenedCount + 1, 8);
+        s_widenedGen.fetch_add(1, std::memory_order_relaxed);
+    }
+    logf("wide", "widened camera aspect %.4f", aspect);
+}
 void setHudAnchoring(bool) {}
 // The desktop F1 menu and the Android touch controls have no Switch counterpart yet (§E 6).
 void menuEvent(const void*) {}
@@ -266,3 +296,23 @@ void save() {}  // nothing to write: the settings are the defaults above
 // The output itself is switch/src/audio_switch.cpp (audout + the 32 kHz -> 48 kHz resample).
 
 }  // namespace rt
+
+#if !defined(R2_GAME_GSWE64)
+// Red Three: the matrix and .movie natives hook Rogue Leader's functions (hle_mtx.cpp, hle_movie.cpp);
+// the - menu's NATIVE MTX and NATIVE MOVIE rows do nothing for another game.
+namespace rt {
+void setNativeMtx(bool) {}
+bool nativeMtxOn() { return false; }
+void setNativeMovie(bool) {}
+bool nativeMovieOn() { return false; }
+}  // namespace rt
+#endif
+
+// Red Three: the deko3d renderer's entry points, for the headless build (RL_NX_DEKO=0); the deko
+// build's own definitions (switch/deko/device.cpp) replace these.
+extern "C" __attribute__((weak)) void aurora_switch_dk_boot_screen(const char*, float, const char*, const char*) {}
+extern "C" __attribute__((weak)) void aurora_switch_dk_release_all(void) {}
+namespace swdk {
+__attribute__((weak)) void overlay_fps_set(bool) {}
+__attribute__((weak)) bool overlay_fps_enabled() { return false; }
+}  // namespace swdk

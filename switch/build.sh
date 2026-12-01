@@ -19,18 +19,24 @@ RL_NX_DEKO="${RL_NX_DEKO:-0}"
 # ---- stage Aurora (both builds; only the deko3d seam edits are conditional)
 STAMP=build-switch/aurora.stamp
 mkdir -p build-switch
-# RL-NX: extern/aurora is a *vendored* tree (encounter/aurora f77492f + Red Two's 33 patches, see
-# docs/SWITCH_PORT.md §G), not a submodule, so the stamp hashes its content. Hashing the content
-# also covers edits made to the tree by hand, which the submodule's commit id did not (SFA-NX,
-# 2026-11-17: two test builds were identical to the one before).
-AURORA_TREE="$(find extern/aurora -type f -print0 | sort -z | xargs -0 sha1sum | sha1sum | cut -c1-12)"
+# Red Three: extern/aurora is the submodule (encounter/aurora 377ed36). The stage is that commit with
+# Red Three's patches/aurora/*.patch, then aurora-rlnx-switch.patch: RL-NX's edits to its vendored
+# Aurora, made against Red Three's patched tree. The stamp hashes the commit and every patch.
+AURORA_TREE="$(git -C extern/aurora rev-parse HEAD | cut -c1-12)-$(cat patches/aurora/*.patch switch/patches/aurora-rlnx-switch.patch | sha1sum | cut -c1-12)"
 INPUTS="$(cat switch/patches/aurora-switch-io-atomic.patch switch/tools/patch-aurora-dawn-status.py \
            switch/tools/patch-aurora-switch-input.py \
            switch/builder/integrate-deko.py | sha1sum | cut -c1-12)-$AURORA_TREE-$RL_NX_DEKO"
 if [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" != "$INPUTS" ] || [ ! -d build-switch/aurora-deko ]; then
   echo "== staging Aurora"
   rm -rf build-switch/aurora-patched build-switch/aurora-deko
-  cp -r extern/aurora build-switch/aurora-patched
+  mkdir -p build-switch/aurora-patched
+  git -C extern/aurora archive HEAD | tar -x -C build-switch/aurora-patched
+  # git apply from the root of a throwaway repository: run inside the parent checkout it resolves
+  # paths against that one and can skip a patch without saying so
+  (cd build-switch/aurora-patched && git init -q && for p in ../../patches/aurora/*.patch \
+       ../../switch/patches/aurora-rlnx-switch.patch; do
+     git apply "$p" || { echo "error: $(basename "$p") does not apply to the staged Aurora"; exit 1; }
+   done && rm -rf .git) || exit 1
   # Applied with patch(1): git apply inside a checkout resolves paths against the repo root and can
   # silently skip a patch. Only the platform patches that this Aurora still takes are applied; the
   # rest are Melee-NX's, written for the older Aurora SFA-NX pins, and do not apply here:
@@ -131,9 +137,12 @@ fi
 
 # RL-NX (2026-11-27): the SD folder and the NRO are RogueLeader-NX; the build number counts runs of this script and
 # is shown under the - menu (main_switch.cpp reads build-switch/build_number.h, written before the stamp touch above)
-D=build-switch/sdcard/switch/RogueLeader-NX
+# Red Three: RebelStrike-NX for Rebel Strike (switch/CMakeLists.txt, RL_NX_APP)
+APP="$(grep -m1 '^RL_NX_APP:' build-switch/CMakeCache.txt 2>/dev/null | cut -d= -f2)"
+[ -n "$APP" ] || APP="$( [ "$(cat build-switch/gen/GAME 2>/dev/null)" = GSWE64 ] && echo RogueLeader-NX || echo RebelStrike-NX )"
+D=build-switch/sdcard/switch/$APP
 mkdir -p debug "$D"
 cp build-switch/RL-NX.elf "debug/RL-NX-$(date +%H%M).elf"
-cp build-switch/RL-NX.nro "$D/RogueLeader-NX.nro"
+cp build-switch/RL-NX.nro "$D/$APP.nro"
 rm -f "$D/RL-NX.nro" "$D/initial_dksh_cache.bin" "$D/initial_pipeline_cache.db"
-ls -la "$D/RogueLeader-NX.nro"
+ls -la "$D/$APP.nro"

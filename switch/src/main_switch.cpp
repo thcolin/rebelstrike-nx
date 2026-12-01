@@ -29,7 +29,7 @@ void menuLoadPrefs();       // RL-NX: menu_switch.cpp - config/settings.cfg, the
 void menuApplyBootPrefs();  // RL-NX: the saved rows that are switched by a call (profiler, perf log, GPU timing)
 }
 
-#define RL_SD_ROOT "sdmc:/switch/RogueLeader-NX"
+#define RL_SD_ROOT RL_NX_SD_ROOT
 #define RL_LOG_PATH RL_SD_ROOT "/logs/log.txt"
 
 // The build stamp: build.sh touches this file so the log's first line carries this build's time (an
@@ -38,6 +38,7 @@ const char rl_build_stamp[] = __DATE__ " " __TIME__;
 // RL-NX (2026-11-27): "v0.1.0 4561" for the bottom of the - menu: the project version (CMake) and build.sh's run counter.
 #if __has_include("build_number.h")
 #include "build_number.h"
+#include "game.h"  // RL_NX_SD_ROOT
 #endif
 #ifndef RL_NX_BUILD_NUMBER
 #define RL_NX_BUILD_NUMBER 0
@@ -135,7 +136,7 @@ int main(int argc, char** argv) {
     rlUpdaterApplyPending();
     const int logFd = open(RL_LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (logFd >= 0 && melee_nx_log_capture_stdio(logFd))
-        printf("RogueLeader-NX %s, build %s\n", rl_nx_version_label, rl_build_stamp);  // RL-NX: the log's first line
+        printf(RL_NX_APP " %s, build %s\n", rl_nx_version_label, rl_build_stamp);  // RL-NX: the log's first line
     else
         printf("warning: no log file at %s\n", RL_LOG_PATH);
 
@@ -177,7 +178,7 @@ int main(int argc, char** argv) {
     if (disc.empty()) {
         // RL-NX (2026-11-27): said on the loading page (the renderer is brought up for it, which is all that is needed to
         // draw text), not on a text console. The boot font has upper case only. + leaves, as the console screen did.
-        banner("no disc image: put your Rogue Leader .iso/.rvz in %s", RL_SD_ROOT);
+        banner("no disc image: put your %s .iso/.rvz in %s", rt::game::kGame.title, RL_SD_ROOT);
         rt::gfx::switchInit();
         // RL-NX: no button reached this loop. Nothing had told hid which controller styles this app wants (the game's
         // SDL gamepad init, which does, runs later), so configure them here and read all pads, not just the default one.
@@ -187,8 +188,8 @@ int main(int argc, char** argv) {
         while (appletMainLoop()) {
             padUpdate(&pad);
             if (padGetButtonsDown(&pad) & (HidNpadButton_Plus | HidNpadButton_A | HidNpadButton_B)) break;
-            aurora_switch_dk_boot_screen("ROGUELEADER-NX", -1.0f, "NO DISC IMAGE FOUND",
-                                         "PUT YOUR ROGUE LEADER .ISO OR .RVZ IN SDMC:/SWITCH/ROGUELEADER-NX   PRESS + TO EXIT");
+            aurora_switch_dk_boot_screen(RL_NX_APP_UPPER, -1.0f, "NO DISC IMAGE FOUND",
+                                         "PUT YOUR DISC .ISO OR .RVZ IN SDMC:/SWITCH/" RL_NX_APP_UPPER "   PRESS + TO EXIT");
         }
         // RL-NX: + did nothing with a plain exit(0) here (Aurora's threads are running). Leave as the updater's restart does:
         // stop Aurora, give the GPU back, end the threads, then libnx returns to hbloader (the homebrew menu).

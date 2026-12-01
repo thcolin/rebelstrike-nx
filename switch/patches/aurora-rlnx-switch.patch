@@ -150,18 +150,10 @@ index 0806828..8236674 100644
  AuroraWindowSize aurora_get_window_size() { return aurora::window::get_window_size(); }
  
 diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
-index cb6c2dd..6ed5f04 100644
+index aa1fe50..f5fb8a3 100644
 --- a/lib/gfx/recording.cpp
 +++ b/lib/gfx/recording.cpp
-@@ -21,6 +21,7 @@
- #include "../window.hpp"
- 
- #include <array>
-+#include <cstdlib>
- #include <cstring>
- #include <new>
- #include <optional>
-@@ -40,6 +41,15 @@ namespace {
+@@ -43,6 +43,15 @@ namespace {
  constexpr Module Log{"aurora::gfx"};
  uint32_t g_droppedDraws = 0;  // draws that did not fit this frame's buffers (frame_has_room)
  
@@ -177,7 +169,7 @@ index cb6c2dd..6ed5f04 100644
  struct FrameRecorder {
    FramePacket* packet = nullptr;
    size_t frameSlot = 0;
-@@ -1030,7 +1040,8 @@ static bool push_clear_draw(ClipRect rect, bool clearColor, bool clearAlpha, boo
+@@ -1038,7 +1047,8 @@ static bool push_clear_draw(ClipRect rect, bool clearColor, bool clearAlpha, boo
  }
  
  static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bool clearColor, bool clearAlpha,
@@ -187,7 +179,7 @@ index cb6c2dd..6ed5f04 100644
    const auto msaaSamples = prevPass.msaaSamples;
    const auto& targetSize = prevPass.colorAttachments[SceneColorAttachmentIndex].size;
    const auto left = std::clamp<int32_t>(rect.x, 0, static_cast<int32_t>(targetSize.width));
-@@ -1039,6 +1050,11 @@ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bo
+@@ -1047,6 +1057,11 @@ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bo
    const auto bottom = std::clamp<int32_t>(rect.y + rect.height, top, static_cast<int32_t>(targetSize.height));
    const ClipRect clearRect{.x = left, .y = top, .width = right - left, .height = bottom - top};
    const bool fullTarget = left == 0 && top == 0 && right == targetSize.width && bottom == targetSize.height;
@@ -199,7 +191,7 @@ index cb6c2dd..6ed5f04 100644
    RenderPass newPass{
        .label = pass_label(g_recorder.inOffscreen ? "Offscreen" : "EFB"),
        .colorAttachments = prevPass.colorAttachments,
-@@ -1051,7 +1067,7 @@ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bo
+@@ -1059,7 +1074,7 @@ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bo
        .copySourceNormalTexture = prevPass.copySourceNormalTexture,
        .msaaSamples = msaaSamples,
        .clearDepthValue = clearDepthValue,
@@ -208,7 +200,7 @@ index cb6c2dd..6ed5f04 100644
        .hasDepth = prevPass.hasDepth,
        .hasStencil = prevPass.hasStencil,
    };
-@@ -1059,7 +1075,7 @@ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bo
+@@ -1067,7 +1082,7 @@ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bo
    for (uint32_t i = 0; i < newPass.colorAttachmentCount; ++i) {
      auto& color = newPass.colorAttachments[i];
      color.loadOp = wgpu::LoadOp::Undefined;
@@ -217,7 +209,7 @@ index cb6c2dd..6ed5f04 100644
        color.clear = true;
      } else {
        color.clear = false;
-@@ -1070,14 +1086,35 @@ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bo
+@@ -1078,14 +1093,35 @@ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bo
      sceneColor.clear = true;
      sceneColor.clearValue = clearColorValue;
    }
@@ -255,7 +247,7 @@ index cb6c2dd..6ed5f04 100644
  }
  
  void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
-@@ -1124,7 +1161,8 @@ void copy_disp(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
+@@ -1149,7 +1185,8 @@ void copy_disp(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
      prevPass.xfbDstY = static_cast<uint32_t>(dstY);
    }
    enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
@@ -409,10 +401,10 @@ index 2af2f96..9651088 100644
    {
      std::lock_guard lk(s_registryMutex);
 diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
-index 420825f..2a6c52e 100644
+index 7bb8102..a732ecd 100644
 --- a/lib/gx/command_processor.cpp
 +++ b/lib/gx/command_processor.cpp
-@@ -22,6 +22,7 @@
+@@ -23,6 +23,7 @@
  #include <bit>
  #include <cmath>
  #include <cstdint>
@@ -420,7 +412,7 @@ index 420825f..2a6c52e 100644
  #include <cstring>
  #include <span>
  #include <vector>
-@@ -659,6 +660,9 @@ struct ZFreezeRef {
+@@ -794,6 +795,9 @@ struct ZFreezeRef {
    gfx::Viewport vp;
  };
  ZFreezeRef sZRef;
@@ -430,7 +422,7 @@ index 420825f..2a6c52e 100644
  
  Mat4x4<float> shader_projection() noexcept {
    // the projection as fill_uniform hands it to the vertex shader
-@@ -767,6 +771,39 @@ bool reads_nbt_cache(GXVtxFmt fmt) noexcept {
+@@ -902,6 +906,39 @@ bool reads_nbt_cache(GXVtxFmt fmt) noexcept {
    return false;
  }
  
@@ -470,7 +462,7 @@ index 420825f..2a6c52e 100644
  void update_zfreeze_plane() noexcept {
    auto& z = sZRef;
    if (!z.pending) {
-@@ -777,6 +814,7 @@ void update_zfreeze_plane() noexcept {
+@@ -912,6 +949,7 @@ void update_zfreeze_plane() noexcept {
    for (u32 i = 0; i < 3; ++i) {
      Vec4<float> pos;
      if (!layout_position(z.layout, z.verts.data() + i * z.vtxSize, pos)) {
@@ -478,7 +470,7 @@ index 420825f..2a6c52e 100644
        return;
      }
      const Vec4<float> mv = transform(z.mtx[i], pos);
-@@ -789,23 +827,34 @@ void update_zfreeze_plane() noexcept {
+@@ -924,23 +962,34 @@ void update_zfreeze_plane() noexcept {
        clip[2] = std::clamp(clip[3] * z.depthBase + clip[2] * z.depthRange, 0.0, clip[3]);
      }
      if (clip[3] == 0.0) {
@@ -514,7 +506,7 @@ index 420825f..2a6c52e 100644
    g_gxState.zFreezePlane = {static_cast<float>(a), static_cast<float>(b), static_cast<float>(c), 0.f};
    ++g_gxState.zFreezePlaneGen;
  }
-@@ -1203,6 +1252,30 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+@@ -1332,6 +1381,30 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
      if (sDrawCache.zFreezePlaneGen != g_gxState.zFreezePlaneGen) {
        g_gxState.dirty |= DirtyUniform;
      }
@@ -911,10 +903,10 @@ index c7a319a..457875a 100644
  // Out-of-line slow path: grows internal buffer then appends data
  void write_data_grow(const void* data, uint32_t length);
 diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
-index 3e8ded5..9d78771 100644
+index 812c433..6f7ad37 100644
 --- a/lib/gx/shader.cpp
 +++ b/lib/gx/shader.cpp
-@@ -834,6 +834,13 @@ auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8
+@@ -835,6 +835,13 @@ auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8
    } else if (diffFn == GX_DF_CLAMP) {
      lightDiffFn = "max(0.0, dot(ldir, mv_nrm))"sv;
    }
@@ -929,7 +921,7 @@ index 3e8ded5..9d78771 100644
      {{
        var lighting = {5};
 diff --git a/lib/gx/texture.cpp b/lib/gx/texture.cpp
-index a6cff84..2e47b79 100644
+index 5adda91..299e8c8 100644
 --- a/lib/gx/texture.cpp
 +++ b/lib/gx/texture.cpp
 @@ -17,6 +17,7 @@

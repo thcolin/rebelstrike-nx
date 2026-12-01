@@ -140,5 +140,6 @@ if(TARGET sqlite3)
     SQLITE_OMIT_WAL SQLITE_MAX_MMAP_SIZE=0
     SQLITE_OMIT_LOAD_EXTENSION SQLITE_TEMP_STORE=3)
   target_sources(sqlite3 PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../src/sqlite_vfs.cpp")
+  target_include_directories(sqlite3 PRIVATE "${RL_ROOT}/src/runtime")  # Red Three: game.h (RL_NX_SD_ROOT)
   target_compile_features(sqlite3 PRIVATE cxx_std_17)
 endif()

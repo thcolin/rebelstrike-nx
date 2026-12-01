@@ -14,6 +14,7 @@
 
 #include "runtime.h"  // rt::discRead, rt::hp, rt::wr32, rt::kMem1Size, rt::logf
 #include "savestate.h"
+#include "game.h"  // RL_NX_SD_ROOT
 
 namespace rt {
 namespace {
@@ -50,6 +51,22 @@ void loadFst() {
 
 }  // namespace
 
+// A movie file (Rebel Strike's .vid, the SDK's .thp): the cinematic skip tells a movie from a
+// bare loading or results screen by these being read (hle_game_glre64.cpp; main.cpp on the PC)
+bool discIsMovie(u64 off) {
+    static size_t last = ~size_t(0);
+    if (last < s_files.size() && off >= s_files[last].off && off < u64(s_files[last].off) + s_files[last].size) return true;
+    for (size_t i = 0; i < s_files.size(); i++) {
+        const auto& f = s_files[i];
+        if (off < f.off || off >= u64(f.off) + f.size) continue;
+        const auto& p = f.path;
+        const bool movie = p.size() > 4 && (p.compare(p.size() - 4, 4, ".vid") == 0 || p.compare(p.size() - 4, 4, ".thp") == 0);
+        if (movie) last = i;
+        return movie;
+    }
+    return false;
+}
+
 std::string discFileAt(u64 off) {
     for (auto& f : s_files)
         if (off >= f.off && off < u64(f.off) + f.size) {
@@ -64,8 +81,10 @@ std::string discFileAt(u64 off) {
 u32 bootDiscSwitch() {
     u8 hdr[0x440];
     if (!discRead(0, hdr, sizeof hdr)) fatal("cannot read the disc header");
-    if (memcmp(hdr, "GSWE64", 6) != 0) fatal("this is not Star Wars: Rogue Leader (USA): game ID %.6s", (const char*)hdr);
-    if (hdr[7] != 0) fatal("unsupported disc revision %u (rev 0 is supported)", hdr[7]);
+    if (memcmp(hdr, rt::game::kGame.id, 6) != 0)
+        fatal("this is not %s (USA, %s): game ID %.6s", rt::game::kGame.fullTitle, rt::game::kGame.id, (const char*)hdr);
+    if (hdr[7] != rt::game::kGame.revision)
+        fatal("unsupported disc revision %u (rev %u is supported)", hdr[7], unsigned(rt::game::kGame.revision));
     const u32 dolOff = be32(hdr + 0x420), fstOff = be32(hdr + 0x424), fstSize = be32(hdr + 0x428),
               fstMax = be32(hdr + 0x42C);
 
@@ -109,7 +128,7 @@ u32 bootDiscSwitch() {
 // Naming it game.iso is the simple case; anything else in the folder is picked up in name order, so
 // a card with one image in it just works.
 std::string findDiscSwitch() {
-    const char* kDirs[] = {"sdmc:/switch/RogueLeader-NX", "sdmc:/switch", "sdmc:/"};
+    const char* kDirs[] = {RL_NX_SD_ROOT, "sdmc:/switch", "sdmc:/"};
     const char* kExts[] = {".iso", ".gcm", ".rvz", ".wia"};
     std::string best;
     for (const char* dir : kDirs) {

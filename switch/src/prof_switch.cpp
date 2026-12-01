@@ -26,6 +26,7 @@
 
 extern "C" void pc_log_line(const char* fmt, ...);
 #include "perfmon.h"  // RL-NX: rlPmFrame (perfmon_switch.cpp)
+#include "game.h"  // RL_NX_SD_ROOT
 extern "C" const char rl_nx_build_stamp[]; // main_switch.cpp
 extern "C" void rl_nx_prof_anchor(void);
 extern "C" void fhAIStats(int* underruns, int* low, int* maxWaitUs); // port/src/ai_shim.c
@@ -35,7 +36,7 @@ extern "C" bool aurora_frame_overlap(void);                           // extern/
 namespace {
 
 // Sampling rate, table sizes and the periodic report interval (30 s).
-constexpr const char* kLogDir = "sdmc:/switch/RogueLeader-NX/logs";
+constexpr const char* kLogDir = RL_NX_SD_ROOT "/logs";
 constexpr u32 kHz = 1000;
 constexpr int kMaxTargets = 8; // main, FIFO, render, shader compiler, audio, spare
 constexpr u32 kTableSize = 1u << 15; // power of two

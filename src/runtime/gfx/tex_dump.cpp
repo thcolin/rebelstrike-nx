@@ -16,6 +16,7 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#include "../game.h"  // RL_NX_SD_ROOT
 
 namespace rt::gfx::texdump {
 namespace {
@@ -251,7 +252,7 @@ const char* directory() {
         if (!d || !*d) return std::string();
         std::string s = d;
 #if defined(__SWITCH__)
-        if (s[0] != '/' && !(s.size() > 1 && s[1] == ':')) s = std::string("sdmc:/switch/RogueLeader-NX/") + s;
+        if (s[0] != '/' && !(s.size() > 1 && s[1] == ':')) s = std::string(RL_NX_SD_ROOT "/") + s;
 #endif
         return s;
     }();

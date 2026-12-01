@@ -36,14 +36,14 @@ def main() -> int:
         return 1
     changed = marked = 0
     for p in files:
-        text = p.read_text(encoding="utf-8", newline="")
+        text = open(p, encoding="utf-8", newline="").read()
         if undo:
             new = RSIG.sub(r"void \1(Ctx& c) {\n", text)
         else:
             new = SIG.sub(r"void \1(Ctx& __restrict c) {\n\2", text)
         marked += len(RSIG.findall(new))
         if new != text:
-            p.write_text(new, encoding="utf-8", newline="")
+            open(p, "w", encoding="utf-8", newline="").write(new)
             changed += 1
     print(f"patch-gen-restrict: {marked} functions marked, {changed} of {len(files)} files rewritten"
           + (" (undo)" if undo else ""))

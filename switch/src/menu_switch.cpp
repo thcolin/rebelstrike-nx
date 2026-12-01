@@ -24,6 +24,7 @@
 #include <sys/stat.h>  // RL-NX: mkdir for config/
 
 #include "hotkeys.h"  // RL-NX: the - menu's presses (SDL path)
+#include "game.h"  // RL_NX_SD_ROOT
 
 namespace rt {
 void logf(const char* tag, const char* fmt, ...);  // runtime.h, which pulls ctx.h (Clang only)
@@ -155,9 +156,9 @@ void syncRows() {
 // (R2_PROFILE=<seconds>), so it is saved as R2_PROFILER and switched on from boot by menuApplyBootPrefs.
 constexpr const char* kPrefKeys[kRowCount] = {"R2_FPS", "R2_STATS", "R2_PROFILER", "R2_PERFLOG", "R2_GPU_TIMING",
                                               "R2_BRIDGE_THREAD", "R2_GP_THREAD", "R2_AUDIO_THREAD", "R2_FAST_PIPE", "R2_GP_RAW", "R2_FRAME_OVERLAP", "R2_NATIVE_MTX", "R2_VM_CENSUS", "R2_NATIVE_MOVIE", "R2_CP_LAG", "R2_HD_TEXTURES", "R2_ASYNC_VBLANK", "R2_DSP_FAST", "R2_INVERT_FLIGHT", "R2_RUMBLE", "R2_GAME_LOG"};  // RL-NX (2026-11-27): R2_HD_LIMIT row removed (an old menu.cfg line is ignored)
-constexpr const char* kPrefDir = "sdmc:/switch/RogueLeader-NX/config";
-constexpr const char* kPrefPath = "sdmc:/switch/RogueLeader-NX/config/settings.cfg";  // RL-NX (2026-11-27): was menu.cfg; boot.cfg is gone, this is the only options file
-constexpr const char* kPrefTmp = "sdmc:/switch/RogueLeader-NX/config/settings.cfg.tmp";
+constexpr const char* kPrefDir = RL_NX_SD_ROOT "/config";
+constexpr const char* kPrefPath = RL_NX_SD_ROOT "/config/settings.cfg";  // RL-NX (2026-11-27): was menu.cfg; boot.cfg is gone, this is the only options file
+constexpr const char* kPrefTmp = RL_NX_SD_ROOT "/config/settings.cfg.tmp";
 int s_bootPref[kRowCount];  // -1: not in the file
 
 void savePrefs() {
@@ -403,7 +404,7 @@ extern "C" bool rl_nx_menu_draw() {
         const char* lines[1] = {t};
         swdk::draw_text(x0 + (W - w) / 2, yy, sc, lines, 1, fg, bg);
     };
-    centred(debug ? "ROGUELEADER-NX DEBUG OPTIONS" : "ROGUELEADER-NX OPTIONS", scale, y, kGold, kBg);
+    centred(debug ? RL_NX_APP_UPPER " DEBUG OPTIONS" : RL_NX_APP_UPPER " OPTIONS", scale, y, kGold, kBg);
     y += lineH;
     if (debug) {
         const char* g = " GAME ";

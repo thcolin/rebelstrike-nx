@@ -27,6 +27,10 @@ done
 # Clang is a Windows binary, so this is a Windows path even when CMake runs under devkitPro's msys2
 # (where DEVKITPRO is /opt/devkitpro). Override with RL_NX_SYSROOT for a non-default install.
 SYS="${RL_NX_SYSROOT:-C:/devkitPro/devkitA64/aarch64-none-elf/include}"
+# Red Three: the libstdc++ folder is named after devkitA64's GCC version (16.1.0, 15.2.0 in the Docker
+# image); RL_NX_GCC_VERSION overrides, otherwise the one installed is used.
+GCCV="${RL_NX_GCC_VERSION:-$(ls "$SYS/c++" 2>/dev/null | sort -V | tail -1)}"
+GCCV="${GCCV:-16.1.0}"
 exec "$CLANG" --target=aarch64-none-elf -mcpu=cortex-a57 -Wno-everything \
-  -isystem "$SYS/c++/16.1.0" -isystem "$SYS/c++/16.1.0/aarch64-none-elf" -isystem "$SYS" \
+  -isystem "$SYS/c++/$GCCV" -isystem "$SYS/c++/$GCCV/aarch64-none-elf" -isystem "$SYS" \
   "$@"
