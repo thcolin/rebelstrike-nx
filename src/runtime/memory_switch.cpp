@@ -77,6 +77,28 @@ inline void wrBytes(u8* p, u32 v, int n) {
 // everything else goes to the old chain below, unchanged (IO first). The VM test comes before IO here safely:
 // 0x7E000000-0x7FFFFFFF and the IO window do not overlap. Each access is still counted exactly once.
 namespace {
+// A guest address outside the arena, the uncached view, IO, the VM region and the locked cache: on PC
+// memory.cpp stops the game with the guest's registers; here memPtr would wrap it into an out-of-bounds host
+// read and Horizon kills the process with no guest context. Stop the same way PC does.
+[[gnu::noinline, gnu::cold]] void wildAccess(u32 a, int n, bool write) {
+    const Ctx& c = curCtx();
+    char regs[600];
+    int k = 0;
+    for (int i = 0; i < 32; i++) k += snprintf(regs + k, sizeof regs - k, "%sr%d=%08X", i % 8 ? " " : "\n  ", i, c.r[i]);
+    snprintf(regs + k, sizeof regs - k, "\n  lr=%08X ctr=%08X", c.lr, c.ctr);
+    // the bytes around each register that points into RAM: the structure the bad address came from
+    for (int i = 0; i < 32; i++) {
+        const u32 p = c.r[i] & ~3u;
+        if (!inArena(p) || p - kGuestRamBase > kGuestRamSize - 48) continue;
+        char line[160];
+        int m = snprintf(line, sizeof line, "r%d %08X:", i, p - 16);
+        for (u32 j = 0; j < 48; j++) m += snprintf(line + m, sizeof line - m, "%s%02X", j % 4 ? "" : " ", g_ram[p - 16 - kGuestRamBase + j]);
+        logf("wild", "%s", line);
+    }
+    fatal("guest %s of %d bytes at unmapped address %08X (current fn %s)%s", write ? "write" : "read", n, a,
+          describeAddr(c.curFn).c_str(), regs);
+}
+
 [[gnu::noinline]] u32 rdChain(u32 a, int n) {
     if (isIo(a)) {
         rl_pm.ioRd[rlPmIoBlock(a)]++;
@@ -91,6 +113,7 @@ namespace {
         return rdBytes(s_lockedCache + (a & (kLockedCacheLen - 1)), n);
     }
     rl_pm.otherRd++;
+    if (!inArena(a) && a - kUncachedBase >= kUncachedLen) [[unlikely]] wildAccess(a, n, false);
     return rdBytes(memPtr(a), n);
 }
 
@@ -111,6 +134,7 @@ namespace {
         return wrBytes(s_lockedCache + (a & (kLockedCacheLen - 1)), v, n);
     }
     rl_pm.otherWr++;
+    if (!inArena(a) && a - kUncachedBase >= kUncachedLen) [[unlikely]] wildAccess(a, n, true);
     wrBytes(memPtr(a), v, n);
 }
 }  // namespace
