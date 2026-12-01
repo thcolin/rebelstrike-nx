@@ -17,6 +17,8 @@
 #include <SDL3/SDL_keyboard.h>
 
 #include <algorithm>
+#include <atomic>  // RL-NX: the - menu's latched edges
+#include <array>
 #include <vector>
 
 #include "hw/gx_fifo.h"
@@ -181,7 +183,9 @@ void refreshModifiers() {
     logf("hotkey", "modifiers (the game's buttons are muted while held):%s", names.empty() ? " none" : names.c_str());
 }
 
+static unsigned s_fired = 0;
 void fire(int action) {
+    s_fired++;
     settings::Settings& s = settings::get();
     switch (action) {
     case settings::HkSaveState: state::request(state::Op::Save, s.stateSlot); break;
@@ -294,7 +298,48 @@ void selfTest() {
 
 }  // namespace
 
+// RL-NX: the - menu's presses (hotkeys.h). Read from the set tick() already queried (one SDL controller query a
+// vblank for both the hotkeys and the menu), and latched: tick() runs once a vblank and the menu reads once a
+// game frame (endFrame), so at 20-30 fps a press seen only for one tick would be lost two times in three.
+// A latched edge stays set until padEdge() consumes it. Atomics: both sides are the guest thread today, but
+// nothing in the API says so.
+std::array<std::atomic<bool>, PadCount> s_padEdge{};
+
+bool padEdge(int which) {
+    return which >= 0 && which < PadCount ? s_padEdge[size_t(which)].exchange(false, std::memory_order_relaxed) : false;
+}
+
+namespace {
+std::array<bool, PadCount> s_lastMenuPad{};
+bool s_minusAlone = false;  // Minus went down and nothing else has been pressed with it yet
+// RL-NX: Minus (SDL "back") is also the modifier of every default pad hotkey (Back + RB saves a state, Back +
+// LB loads one, Back + d-pad picks a slot or toggles texture packs). Toggling the panel when Minus goes down
+// opened it on every save state, and the d-pad half of the combination then moved its cursor. The panel
+// toggles when Minus comes back *up* without any other button having been pressed while it was held.
+void pollMenuPad(const Set& held) {
+    static SDL_GamepadButton const kButtons[PadCount] = {
+        SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN,
+        SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_SOUTH,
+        SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER};  // RL-NX: L / R switch the menu's tabs
+    const auto down = [&](int b) { return std::find(held.begin(), held.end(), b) != held.end(); };
+    const bool minus = down(int(SDL_GAMEPAD_BUTTON_BACK));
+    const bool others = int(held.size()) > (minus ? 1 : 0);
+    if (minus && !s_lastMenuPad[PadMinus]) s_minusAlone = !others;  // Minus pressed: alone so far?
+    else if (minus && others) s_minusAlone = false;                 // a combination: a hotkey, not the menu
+    if (!minus && s_lastMenuPad[PadMinus] && s_minusAlone)
+        s_padEdge[PadMinus].store(true, std::memory_order_relaxed);  // tapped alone: toggle the panel
+    s_lastMenuPad[PadMinus] = minus;
+    for (int i = PadMinus + 1; i < PadCount; i++) {
+        const bool now = down(int(kButtons[i])) && !minus;  // Minus + d-pad is a hotkey, not menu navigation
+        if (now && !s_lastMenuPad[size_t(i)]) s_padEdge[size_t(i)].store(true, std::memory_order_relaxed);
+        s_lastMenuPad[size_t(i)] = now;
+    }
+}
+}  // namespace
+
 void tick() {
+    // RL-NX: the - menu's edges come from the same controller query as the hotkeys (pollMenuPad below), so
+    // there is exactly one SDL controller query a vblank. R2_MENU_PAD=0 leaves the menu without input (bisect).
     static const bool test = envFlag("R2_HOTKEY_TEST");
     // R2_TEXTURE_TOGGLE_TEST=<seconds>: the texture pack hotkey's action once, then (automated
     // runs take no hotkeys)
@@ -310,7 +355,12 @@ void tick() {
     selfTest();
     refreshModifiers();
     const bool enabled = !gfx::menuOpen() && !s_cap.active && (!automated() || test);
-    const Set held[kDevices] = {enabled ? heldPad() : Set{}, enabled ? heldKeys() : Set{}};
+    static const bool menuPad = !getenv("R2_MENU_PAD") || atoi(getenv("R2_MENU_PAD")) != 0;  // RL-NX
+    // RL-NX: one query for both. While the panel is open the hotkeys are off but the menu still needs presses.
+    const bool menuInput = menuPad && !automated();  // scripted runs (R2_INPUT) never open it by hand
+    const Set padNow = enabled || menuInput ? heldPad() : Set{};
+    if (menuInput) pollMenuPad(padNow);
+    const Set held[kDevices] = {enabled ? padNow : Set{}, enabled ? heldKeys() : Set{}};
     bool sat[settings::HkCount][kDevices] = {};
     for (int d = 0; d < kDevices; d++)
         for (int a = 0; a < settings::HkCount; a++) sat[a][d] = !combo(a, d).empty() && contains(held[d], combo(a, d));
@@ -342,6 +392,7 @@ void tick() {
 }
 
 bool muteGame() { return s_mute; }
+unsigned fireCount() { return s_fired; }
 
 std::string label(int action, bool pad) {
     const Set& c = combo(action, pad ? 0 : 1);

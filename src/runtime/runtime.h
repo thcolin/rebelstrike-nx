@@ -28,6 +28,13 @@ void printHostStack(FILE* f, int skip);  // main.cpp: the host call stack, symbo
 #endif
 
 // --- memory ---------------------------------------------------------------------------
+void vmCensusSet(bool on);  // RL-NX (Stage 9): VM CENSUS (memory_switch.cpp)
+bool vmCensusOn();
+void vmCensusFrame();  // once per vblank (gx_bridge.cpp): writes logs/vmcensus.txt every 30 s while on
+void setNativeMtx(bool on);  // RL-NX (Stage 9): NATIVE MTX (hle_mtx.cpp)
+bool nativeMtxOn();
+void setNativeMovie(bool on);  // RL-NX (Stage 10): NATIVE MOVIE (hle_movie.cpp)
+bool nativeMovieOn();
 constexpr u32 kMem1Size = 0x01800000;
 constexpr u32 kVmBase = 0x7E000000, kVmSize = 0x02000000;
 constexpr u32 kLockedCache = 0xE0000000, kLockedCacheSize = 0x4000;
@@ -70,6 +77,29 @@ void diagFramePresented(u32 draws, u64 presentTb);
 u64 diagLastPresentTb();  // time base of the last frame the game presented (0: none yet)  // presentTb: time in aurora_end_frame
 extern u64 g_idleTb;  // time the guest's host thread waited for the next event (idleWait)
 
+// RL-NX (PERF_PLAN phase 0): measurement and correctness groundwork, see meter.cpp. meterInit reads
+// R2_ICOUNT / R2_STATE_HASH from the environment, meterFrame prints a state hash at the frames asked
+// for, and guestStateHash is the same XXH3 over registers and RAM.
+void meterInit();
+void meterFrame(u32 frame);
+u64 guestStateHash();
+
+// RL-NX (PERF_PLAN phase 0b): R2_DETERMINISTIC=1 replaces the guest's wall clock with a virtual one that
+// advances one frame period per presented frame (events.cpp). detInit reads the switch, detAdvanceFrame
+// moves the clock, deterministicClock says whether it is on.
+void detInit();
+void detAdvanceFrame();
+bool deterministicClock();
+
+// RL-NX (PERF_PLAN phase 0b-ii): the oracle test (oracle.cpp). oracleInit reads R2_ORACLE=<n>; oracleProbe is
+// emitted at every guest function entry of a probe build and runs that function under the interpreter and
+// under the recompiled code from identical bytes.
+void oracleInit();
+void oracleProbe(u32 pc, Ctx& c);
+void interpretBounded(Ctx& c, u32 addr, u64 limit);
+extern u64 g_interpLimit;
+extern bool g_interpHitLimit;
+
 // --- time and events ------------------------------------------------------------------
 constexpr u64 kBusClock = 162000000, kCpuClock = 486000000, kTbClock = kBusClock / 4;
 u64 tbNow();
@@ -81,6 +111,8 @@ bool scheduled(int id);
 void eventsInit();
 void runDueEvents();               // on the guest thread: fire every due event
 void wakeGuest();                  // from any host thread: make the guest poll
+void gxGpPoll();                   // RL-NX (9.57): hw/gx_fifo.h - apply PE events the GP thread posted
+void gxGpKick();                   // RL-NX (9.57): hw/gx_fifo.h - the GP thread sees everything queued
 enum Event : int {
     EV_VI = 0,
     EV_DEC,

@@ -139,5 +139,11 @@ struct HostLayout {
 HostLayout hostLayout();
 u8* fiberStackRegion();
 constexpr u32 kMaxFibers = 16;
+#if defined(__SWITCH__)
+// RL-NX: 1 MiB per fiber. A GameCube guest thread's own stack is 8-64 KiB and the host frames that
+// mirror them are a few times larger; 16 x 16 MiB would not fit beside the 256 MiB guest arena.
+constexpr u64 kFiberStackSize = 1ull << 20;
+#else
 constexpr u64 kFiberStackSize = 16ull << 20;  // as the main thread's (/STACK)
+#endif
 }  // namespace rt

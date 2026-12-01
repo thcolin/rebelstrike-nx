@@ -58,6 +58,21 @@ bool Config::load(const std::string& dir) {
         }
     };
     lines.clear();
+    // RL-NX (Stage 9): the VM census's site list (switch/tools/vm_census.py): "<pc> <reads> <writes>" lines
+    if (readLines(dir + "/vmsites.txt", lines)) {
+        for (auto& l : lines)
+            if (l.size() >= 2 && l[0] == "F") vmFns.insert(uint32_t(std::stoul(l[1], nullptr, 16)));
+            else if (!l.empty()) vmSites.insert(uint32_t(std::stoul(l[0], nullptr, 16)));
+    }
+    lines.clear();
+    // RL-NX (Stage 11): fastmem's tested sites (the census's slow accesses that are not VM: locked cache, uncached view,
+    // IO, the gather pipe through a plain store), same format as vmsites.txt
+    if (readLines(dir + "/fmchecked.txt", lines)) {
+        for (auto& l : lines)
+            if (l.size() >= 2 && l[0] == "F") fmFns.insert(uint32_t(std::stoul(l[1], nullptr, 16)));
+            else if (!l.empty()) fmSites.insert(uint32_t(std::stoul(l[0], nullptr, 16)));
+    }
+    lines.clear();
     if (readLines(dir + "/hooks.txt", lines)) {
         for (auto& l : lines) {
             if (l.size() < 2) continue;
@@ -72,6 +87,7 @@ bool Config::load(const std::string& dir) {
             else if (l[0] == "noentry") notEntries.insert(a);
             else if (l[0] == "idle") idleLoops.insert(a);
             else if (l[0] == "nopoll") noPollLoops.insert(a);
+            else if (l[0] == "abi") abiHooks.insert(a);  // RL-NX (Stage 9): see hooks.txt
             else {
                 fprintf(stderr, "hooks.txt: unknown kind %s\n", l[0].c_str());
                 return false;

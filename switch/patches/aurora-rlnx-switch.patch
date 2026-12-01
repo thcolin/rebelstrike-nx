@@ -1,0 +1,1053 @@
+diff --git a/include/aurora/texture.hpp b/include/aurora/texture.hpp
+index cbe8ad2..bd8e88b 100644
+--- a/include/aurora/texture.hpp
++++ b/include/aurora/texture.hpp
+@@ -94,6 +94,9 @@ void clear_replacements();
+ // INT32_MIN: none), without unregistering or dropping prefetched data: e.g. texture packs (priority
+ // 0) switched off for a moment by a hotkey while higher-priority replacements stay.
+ void set_replacement_priority_floor(int32_t floor);
++// RL-NX (Stage 12): a file replacement larger than maxSize in either dimension drops its top mip levels until it
++// fits (0: no limit, the default). Applies to textures loaded after the call.
++void set_replacement_max_size(uint32_t maxSize);
+ 
+ ReplacementGroup load_replacement_directory(const std::filesystem::path& root, ReplacementOptions options = {});
+ void reload_replacement_directory(const std::filesystem::path& root, ReplacementGroup& group,
+diff --git a/lib/aurora.cpp b/lib/aurora.cpp
+index 0806828..8236674 100644
+--- a/lib/aurora.cpp
++++ b/lib/aurora.cpp
+@@ -32,6 +32,8 @@
+ #include <SDL3/SDL_init.h>
+ #include <magic_enum.hpp>
+ #include <mutex>
++#include <atomic>  // RL-NX (Stage 7)
++#include <memory>  // RL-NX (Stage 7): std::make_shared
+ 
+ #include "system_info.hpp"
+ #include "tracy/Tracy.hpp"
+@@ -98,6 +100,11 @@ bool g_initialFrame = false;
+ bool g_gamepadInitialized = false;
+ #ifdef AURORA_ENABLE_GX
+ bool g_imguiFrame = false;
++// RL-NX (Stage 7): frame overlap (end_frame). On by default; the - menu's FRAME OVERLAP row turns it off.
++std::atomic_bool g_frameOverlap{true};
++std::atomic_bool g_gfxFrameOpen{false};    // a gfx frame is open for recording (written at frame boundaries)
++bool g_nextFrameBegun = false;             // producer: the last boundary opened the next frame
++std::atomic_bool g_boundaryXfbState{false}; // the XFB state the boundary saw (begin_frame's ImGui test)
+ 
+ void initialize_ui(const AuroraWindowSize& size) {
+   if (gfx::xfb_target() == gfx::InvalidPresentTarget) {
+@@ -274,15 +281,25 @@ bool begin_frame() noexcept {
+     return false;
+   }
+ 
+-  // Apply pending viewport policy before beginning the frame
+-  gx::update();
+-  if (!gfx::begin_frame()) {
+-    return false;
++  // RL-NX (Stage 7): with frame overlap the FIFO thread already opened this frame at the last frame boundary
++  // (end_frame below); otherwise open it here, as upstream does.
++  bool xfbState;
++  if (g_nextFrameBegun) {
++    g_nextFrameBegun = false;
++    xfbState = g_boundaryXfbState.load(std::memory_order_acquire);
++  } else {
++    // Apply pending viewport policy before beginning the frame
++    gx::update();
++    if (!gfx::begin_frame()) {
++      return false;
++    }
++    g_gfxFrameOpen.store(true, std::memory_order_relaxed);
++    xfbState = static_cast<bool>(gfx::efb::applied_state().xfb.state);
+   }
+ 
+   const auto size = window::get_window_size();
+   initialize_ui(size);
+-  g_imguiFrame = gfx::efb::applied_state().xfb.state && imgui::is_initialized();
++  g_imguiFrame = xfbState && imgui::is_initialized();
+   if (g_imguiFrame) {
+     imgui::new_frame(size);
+   }
+@@ -291,18 +308,12 @@ bool begin_frame() noexcept {
+   return true;
+ }
+ 
+-void end_frame() noexcept {
+-  ZoneScoped;
+ #ifdef AURORA_ENABLE_GX
+-  gx::fifo::drain();
+-  gx::fifo::end_frame();
++// RL-NX (Stage 7): the end of a frame's recording: texture housekeeping, the open pass, the XFB present and the
++// hand-off to the render worker. Runs on the producer after a drain, or on the FIFO thread at a frame boundary.
++void submit_frame(imgui::DrawData drawData) noexcept {
+   gx::texture::end_frame();
+   gfx::finish();
+-  imgui::DrawData drawData;
+-  if (g_imguiFrame) {
+-    drawData = imgui::freeze();
+-    g_imguiFrame = false;
+-  }
+   const auto efb = gfx::efb::applied_state();
+   wgpu::BindGroup rmlBindGroup;
+   bool rmlOverlay = false;
+@@ -347,9 +358,45 @@ void end_frame() noexcept {
+     TracyPlot("aurora: lastStorageSize", static_cast<int64_t>(stats.lastStorageSize));
+     TracyPlot("aurora: lastTextureUploadSize", static_cast<int64_t>(stats.lastTextureUploadSize));
+   });
++}
+ 
+-#endif
++// RL-NX (Stage 7): frame overlap (ported from SFA-NX). With it on and the FIFO on its own thread, the frame's ImGui
++// data is frozen here and the rest is queued behind the frame's commands: the FIFO thread ends the recording,
++// submits it and opens the next frame (gx::update + gfx::begin_frame), and begin_frame finds it open. The producer
++// (RL-NX's GX bridge worker) goes straight on with the next frame instead of waiting for this one to be decoded.
++// Off: drain and submit here, as upstream does. The - menu's FRAME OVERLAP row switches it (aurora_set_frame_overlap).
++void end_frame() noexcept {
++  ZoneScoped;
++  imgui::DrawData drawData;
++  if (g_imguiFrame) {
++    drawData = imgui::freeze();
++    g_imguiFrame = false;
++  }
++  if (g_frameOverlap.load(std::memory_order_relaxed) &&
++      gx::fifo::processing_mode() == gx::fifo::ProcessingMode::Thread) {
++    gx::fifo::set_frame_inactive();
++    auto frozen = std::make_shared<imgui::DrawData>(std::move(drawData));
++    gx::fifo::end_frame_async([frozen] {
++      gx::fifo::clear_draw_cache();
++      if (g_gfxFrameOpen.load(std::memory_order_relaxed)) {
++        submit_frame(std::move(*frozen));
++      }
++      gx::update();
++      g_gfxFrameOpen.store(gfx::begin_frame(), std::memory_order_relaxed);
++      g_boundaryXfbState.store(static_cast<bool>(gfx::efb::applied_state().xfb.state), std::memory_order_release);
++    });
++    g_nextFrameBegun = true;
++    return;
++  }
++  gx::fifo::drain();
++  gx::fifo::end_frame();
++  if (g_gfxFrameOpen.exchange(false, std::memory_order_relaxed)) {
++    submit_frame(std::move(drawData));
++  }
+ }
++#else
++void end_frame() noexcept {}
++#endif
+ } // namespace
+ } // namespace aurora
+ 
+@@ -361,6 +408,11 @@ void aurora_shutdown() { aurora::shutdown(); }
+ const AuroraEvent* aurora_update() { return aurora::update(); }
+ bool aurora_begin_frame() { return aurora::begin_frame(); }
+ void aurora_end_frame() { aurora::end_frame(); }
++#ifdef AURORA_ENABLE_GX
++// RL-NX (Stage 7): frame overlap switch (switch/src/menu_switch.cpp FRAME OVERLAP, prof_switch.cpp profile header)
++extern "C" void aurora_set_frame_overlap(bool value) { aurora::g_frameOverlap.store(value, std::memory_order_relaxed); }
++extern "C" bool aurora_frame_overlap() { return aurora::g_frameOverlap.load(std::memory_order_relaxed); }
++#endif
+ SDL_Window* aurora_get_window() { return aurora::window::get_sdl_window(); }
+ AuroraWindowSize aurora_get_window_size() { return aurora::window::get_window_size(); }
+ 
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index cb6c2dd..6ed5f04 100644
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -21,6 +21,7 @@
+ #include "../window.hpp"
+ 
+ #include <array>
++#include <cstdlib>
+ #include <cstring>
+ #include <new>
+ #include <optional>
+@@ -40,6 +41,15 @@ namespace {
+ constexpr Module Log{"aurora::gfx"};
+ uint32_t g_droppedDraws = 0;  // draws that did not fit this frame's buffers (frame_has_room)
+ 
++// RL-NX: R2_DEPTH_LOG - one line per pass that a copy ends, naming whether the depth buffer the next pass
++// draws into was really cleared. The level builds each frame from two 640x226 display copies (top and bottom
++// half in separate EFB passes); a half that keeps stale depth loses its own geometry and the picture flickers.
++// This says which half, and whether the depth clear became the pass's own load op or only a clear draw.
++bool depth_log_enabled() noexcept {
++  static const bool on = std::getenv("R2_DEPTH_LOG") != nullptr;
++  return on;
++}
++
+ struct FrameRecorder {
+   FramePacket* packet = nullptr;
+   size_t frameSlot = 0;
+@@ -1030,7 +1040,8 @@ static bool push_clear_draw(ClipRect rect, bool clearColor, bool clearAlpha, boo
+ }
+ 
+ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bool clearColor, bool clearAlpha,
+-                                   bool clearDepth, Vec4<float> clearColorValue, float clearDepthValue) {
++                                   bool clearDepth, Vec4<float> clearColorValue, float clearDepthValue,
++                                   int32_t xfbDstY = -1) {
+   const auto msaaSamples = prevPass.msaaSamples;
+   const auto& targetSize = prevPass.colorAttachments[SceneColorAttachmentIndex].size;
+   const auto left = std::clamp<int32_t>(rect.x, 0, static_cast<int32_t>(targetSize.width));
+@@ -1039,6 +1050,11 @@ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bo
+   const auto bottom = std::clamp<int32_t>(rect.y + rect.height, top, static_cast<int32_t>(targetSize.height));
+   const ClipRect clearRect{.x = left, .y = top, .width = right - left, .height = bottom - top};
+   const bool fullTarget = left == 0 && top == 0 && right == targetSize.width && bottom == targetSize.height;
++  // RL-NX: the same two decisions the pass and the clear draw below make, kept here for R2_DEPTH_LOG. The
++  // draw count is taken now: emplace_back below may reallocate the pass vector and invalidate prevPass.
++  const size_t endDraws = prevPass.commands.size();
++  const bool passDepthClear = clearDepth && fullTarget;
++  const bool depthClearDraw = clearDepth && !fullTarget;
+   RenderPass newPass{
+       .label = pass_label(g_recorder.inOffscreen ? "Offscreen" : "EFB"),
+       .colorAttachments = prevPass.colorAttachments,
+@@ -1051,7 +1067,7 @@ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bo
+       .copySourceNormalTexture = prevPass.copySourceNormalTexture,
+       .msaaSamples = msaaSamples,
+       .clearDepthValue = clearDepthValue,
+-      .clearDepth = clearDepth && fullTarget,
++      .clearDepth = passDepthClear,
+       .hasDepth = prevPass.hasDepth,
+       .hasStencil = prevPass.hasStencil,
+   };
+@@ -1059,7 +1075,7 @@ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bo
+   for (uint32_t i = 0; i < newPass.colorAttachmentCount; ++i) {
+     auto& color = newPass.colorAttachments[i];
+     color.loadOp = wgpu::LoadOp::Undefined;
+-    if (color.semantic == ColorAttachmentSemantic::Normal && clearDepth && fullTarget) {
++    if (color.semantic == ColorAttachmentSemantic::Normal && passDepthClear) {
+       color.clear = true;
+     } else {
+       color.clear = false;
+@@ -1070,14 +1086,35 @@ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bo
+     sceneColor.clear = true;
+     sceneColor.clearValue = clearColorValue;
+   }
++  const bool colorClearDraw = clearColor && !fullColorClear;
+   newPass.commands.reserve(2048);
+   current_render_passes().emplace_back(std::move(newPass));
+   ++g_recorder.currentRenderPass;
+ 
+-  push_clear_draw(clearRect, clearColor && !fullColorClear, clearAlpha && !fullColorClear, clearDepth && !fullTarget,
+-                  clearColorValue, clearDepthValue);
++  push_clear_draw(clearRect, colorClearDraw, clearAlpha && !fullColorClear, depthClearDraw, clearColorValue,
++                  clearDepthValue);
+   push_command(CommandType::SetViewport, Command::Data{.setViewport = g_recorder.cachedViewport});
+   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
++
++  // RL-NX: R2_DEPTH_LOG - after the pass and its clear draw are decided, so the line reports what the GPU will
++  // actually do: passDepthClear is the depth attachment's LoadOp::Clear, depthDraw a full-buffer clear draw in
++  // this pass, and both false means the next half draws over whatever depth the XFB copy found. scored half
++  // index restarts at each frame, so "half 0" and "half 1" are the frame's top and bottom 640x226 passes.
++  if (depth_log_enabled()) {
++    static uint32_t s_loggedFrame = UINT32_MAX;
++    static uint32_t s_loggedHalf = 0;
++    const uint32_t frameId = g_recorder.packet->frameId;
++    if (frameId != s_loggedFrame) {
++      s_loggedFrame = frameId;
++      s_loggedHalf = 0;
++    }
++    const int32_t half = xfbDstY >= 0 ? static_cast<int32_t>(s_loggedHalf++) : -1;
++    Log.info("[depthclear] frame {} half {} pass {}: copy {},{},{}x{} of {}x{} full={} xfbLine={} draws={} "
++             "req color={} alpha={} depth={} -> passDepthClear={} depthDraw={} passColorClear={} colorDraw={} z={:.4f}",
++             frameId, half, g_recorder.currentRenderPass, left, top, right - left, bottom - top, targetSize.width,
++             targetSize.height, fullTarget, xfbDstY, endDraws, clearColor, clearAlpha, clearDepth,
++             passDepthClear, depthClearDraw, fullColorClear, colorClearDraw, clearDepthValue);
++  }
+ }
+ 
+ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
+@@ -1124,7 +1161,8 @@ void copy_disp(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
+     prevPass.xfbDstY = static_cast<uint32_t>(dstY);
+   }
+   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
+-  resume_pass_after_copy(prevPass, rect, clearColor, clearAlpha, clearDepth, clearColorValue, clearDepthValue);
++  resume_pass_after_copy(prevPass, rect, clearColor, clearAlpha, clearDepth, clearColorValue, clearDepthValue,
++                         xfbHeight != 0 ? dstY : -1);
+ }
+ 
+ void clear_rect(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth, Vec4<float> clearColorValue,
+diff --git a/lib/gfx/texture_convert.cpp b/lib/gfx/texture_convert.cpp
+index b2f791b..776f3d9 100644
+--- a/lib/gfx/texture_convert.cpp
++++ b/lib/gfx/texture_convert.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cmath>
+ #include <cstring>
+ 
+ #include <tracy/Tracy.hpp>
+@@ -33,7 +34,7 @@ size_t calc_offset_rgba8(uint32_t x, uint32_t y, uint32_t width) {
+ /**
+  * Downscales RGBA8 data using a simple box filter.
+  */
+-ByteBuffer downscale(const uint8_t* src, uint32_t srcWidth, uint32_t srcHeight, uint32_t dstWidth, uint32_t dstHeight) {
++[[maybe_unused]] ByteBuffer downscale(const uint8_t* src, uint32_t srcWidth, uint32_t srcHeight, uint32_t dstWidth, uint32_t dstHeight) {
+   ByteBuffer dst{calc_size_rgba8(dstWidth, dstHeight)};
+   auto* dstPixels = dst.data();
+   for (uint32_t y = 0; y < dstHeight; ++y) {
+@@ -61,7 +62,7 @@ ByteBuffer downscale(const uint8_t* src, uint32_t srcWidth, uint32_t srcHeight,
+   return dst;
+ }
+ 
+-float avg_diff(const uint8_t* lhs, const uint8_t* rhs, uint32_t width, uint32_t height) {
++[[maybe_unused]] float avg_diff(const uint8_t* lhs, const uint8_t* rhs, uint32_t width, uint32_t height) {
+   double diffSum = 0.0;
+   const size_t byteCount = calc_size_rgba8(width, height);
+   for (size_t i = 0; i < byteCount; ++i) {
+@@ -77,6 +78,13 @@ float avg_diff(const uint8_t* lhs, const uint8_t* rhs, uint32_t width, uint32_t
+  * distance effects. This is achieved by downscaling the mipmaps using a box filter and comparing the average pixel
+  * difference between the original and downscaled mipmaps.
+  */
++// RL-NX (PERF_HANDOFF 9.53): the same question, sampled. The original box-filtered the whole chain into fresh
++// buffers (one allocation and a full pass per level) and compared every texel, so a cold 512x512 mipmapped
++// texture cost a full-size downscale chain on the GX processing thread - the 140-200 ms frames of the 20:14
++// hardware run sat in here and convert_texture. This compares each level with a 2x2 box of the level above it
++// (not of the re-downscaled chain) at no more than ~1024 evenly spread texels a level, and allocates nothing.
++// An authored chain differs from the box of its parent at every level, so it is still caught; a filtered
++// chain still reads as filtered.
+ bool arb_mip_check(uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint8_t> data) {
+   if (mips < 2) {
+     return false;
+@@ -99,12 +107,37 @@ bool arb_mip_check(uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint
+     height = std::max(height >> 1, 1u);
+   }
+ 
+-  ByteBuffer downscaled;
+   float totalDiff = 0.0f;
+   for (uint32_t mip = 0; mip + 1 < mips; ++mip) {
+-    const uint8_t* src = mip == 0 ? levels[mip] : downscaled.data();
+-    downscaled = downscale(src, widths[mip], heights[mip], widths[mip + 1], heights[mip + 1]);
+-    totalDiff += avg_diff(levels[mip + 1], downscaled.data(), widths[mip + 1], heights[mip + 1]);
++    const uint8_t* src = levels[mip];
++    const uint8_t* dst = levels[mip + 1];
++    const uint32_t sw = widths[mip], sh = heights[mip], dw = widths[mip + 1], dh = heights[mip + 1];
++    uint32_t step = 1;
++    while ((dw / step) * (dh / step) > 1024) {
++      step <<= 1;
++    }
++    double diffSum = 0.0;
++    uint32_t samples = 0;
++    for (uint32_t y = 0; y < dh; y += step) {
++      const uint32_t sy0 = std::min(y * 2, sh - 1);
++      const uint32_t sy1 = std::min(sy0 + 1, sh - 1);
++      for (uint32_t x = 0; x < dw; x += step) {
++        const uint32_t sx0 = std::min(x * 2, sw - 1);
++        const uint32_t sx1 = std::min(sx0 + 1, sw - 1);
++        const uint8_t* a = src + calc_offset_rgba8(sx0, sy0, sw);
++        const uint8_t* b = src + calc_offset_rgba8(sx1, sy0, sw);
++        const uint8_t* c = src + calc_offset_rgba8(sx0, sy1, sw);
++        const uint8_t* d = src + calc_offset_rgba8(sx1, sy1, sw);
++        const uint8_t* o = dst + calc_offset_rgba8(x, y, dw);
++        for (int ch = 0; ch < 4; ++ch) {
++          const int box = (int(a[ch]) + b[ch] + c[ch] + d[ch] + 2) / 4;
++          const int diff = int(o[ch]) - box;
++          diffSum += double(diff * diff);
++        }
++        ++samples;
++      }
++    }
++    totalDiff += static_cast<float>(std::sqrt(diffSum / (double(samples) * 4.0)) / 2.56);
+   }
+   return (totalDiff / static_cast<float>(mips - 1)) > kArbMipThreshold;
+ }
+diff --git a/lib/gfx/texture_replacement.cpp b/lib/gfx/texture_replacement.cpp
+index 2af2f96..9651088 100644
+--- a/lib/gfx/texture_replacement.cpp
++++ b/lib/gfx/texture_replacement.cpp
+@@ -729,8 +729,41 @@ std::optional<gfx::ConvertedTexture> load_encoded_replacement(Source&& src) noex
+   };
+ }
+ 
++// RL-NX (Stage 12): set_replacement_max_size. A replacement wider or taller than the limit drops its top mip levels
++// until it fits (only levels it carries: a texture with no mips stays as it is). HD packs ship 4096x4096 BC7 with a
++// full chain (22 MiB each); a console at 720p/1080p never samples the top levels, and a level's worth of them would
++// not fit in the Switch's memory.
++std::atomic<uint32_t> s_replacementMaxSize{0};
++void limit_replacement_size(gfx::ConvertedTexture& t) noexcept {
++  const uint32_t lim = s_replacementMaxSize.load(std::memory_order_relaxed);
++  if (lim == 0 || t.mips <= 1) {
++    return;
++  }
++  uint32_t drop = 0;
++  while (drop + 1 < t.mips && (std::max(t.width >> drop, 1u) > lim || std::max(t.height >> drop, 1u) > lim)) {
++    ++drop;
++  }
++  if (drop == 0) {
++    return;
++  }
++  const uint64_t skip = gfx::calc_texture_size(t.format, t.width, t.height, drop);
++  if (skip == 0 || skip >= t.data.size()) {
++    return;
++  }
++  ByteBuffer data{t.data.size() - skip};
++  std::memcpy(data.data(), t.data.data() + skip, data.size());
++  t.width = std::max(t.width >> drop, 1u);
++  t.height = std::max(t.height >> drop, 1u);
++  t.mips -= drop;
++  t.data = std::move(data);
++}
++
+ std::optional<gfx::ConvertedTexture> load_file_replacement(const EntryLoadSnapshot& entry) noexcept {
+-  return load_encoded_replacement(FileTextureSource{.path = entry.path});
++  auto t = load_encoded_replacement(FileTextureSource{.path = entry.path});
++  if (t.has_value()) {
++    limit_replacement_size(*t);  // RL-NX (Stage 12)
++  }
++  return t;
+ }
+ 
+ std::optional<gfx::ConvertedTexture> load_virtual_replacement(const EntryLoadSnapshot& entry) noexcept {
+@@ -1630,6 +1663,9 @@ void clear_replacements() {
+   clear_prefetched_replacements();
+ }
+ 
++// RL-NX (Stage 12): see limit_replacement_size (textures loaded after the call)
++void set_replacement_max_size(uint32_t maxSize) { s_replacementMaxSize.store(maxSize, std::memory_order_relaxed); }
++
+ void set_replacement_priority_floor(int32_t floor) {
+   {
+     std::lock_guard lk(s_registryMutex);
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 420825f..2a6c52e 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -22,6 +22,7 @@
+ #include <bit>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <span>
+ #include <vector>
+@@ -659,6 +660,9 @@ struct ZFreezeRef {
+   gfx::Viewport vp;
+ };
+ ZFreezeRef sZRef;
++// RL-NX (R2_ZFREEZE_LOG=1): how many draws have taken their depth from the plane, and how many of those were
++// logged. File-statics so the two Log.info lines below stay one per draw and not one per frame.
++static unsigned long s_zfreezeDraws = 0, s_zfreezeLogged = 0;
+ 
+ Mat4x4<float> shader_projection() noexcept {
+   // the projection as fill_uniform hands it to the vertex shader
+@@ -767,6 +771,39 @@ bool reads_nbt_cache(GXVtxFmt fmt) noexcept {
+   return false;
+ }
+ 
++// RL-NX (R2_ZFREEZE_GUARD=1): a zfreeze draw writes the reference plane's depth into the whole primitive, so a
++// plane that is not a depth function is not a small error - it is a whole-screen constant. Run 4
++// (11252026-1025) logged the planes and they are not depths at all: `-3185723047936 -144038467919679361385152643072
++// 546779655190486643832283874000371712`, and `-555531554548543596752385909702262784 -inf inf` on the next one.
++// Those clamp to 1.0 (or to NaN) over the whole viewport, which is the far end of this port's reversed depth: every
++// depth-tested draw behind it is rejected while the undepth-tested stars, sprites and HUD still paint. The guard
++// rejects a fit that is not a plane and writes the flat far depth a backdrop should write instead (0.0), which
++// cannot reject anything. Default off: it is a candidate fix, not proven on hardware.
++namespace {
++bool zfreeze_plane_sane(double a, double b, double c) noexcept {
++  // A depth slope is per pixel in a 640x480-ish target: |a| and |b| above 1 mean depth 1.0 within one pixel, and
++  // |c| above 2 is outside the depth range at the origin. Anything beyond that came from a near-zero determinant.
++  return std::isfinite(a) && std::isfinite(b) && std::isfinite(c) && std::fabs(a) <= 1.0 && std::fabs(b) <= 1.0 &&
++         std::fabs(c) <= 2.0;
++}
++void zfreeze_plane_flat(const char* why) noexcept {
++  // RL-NX: on by default since the SD layout change (2026-11-26); R2_ZFREEZE_GUARD=0 turns it off (diagnostic only).
++  static const bool guard = [] {
++    const char* e = getenv("R2_ZFREEZE_GUARD");
++    return !(e != nullptr && *e == '0');
++  }();
++  if (!guard) {
++    return; // keep the previous plane, as this code always did
++  }
++  static unsigned replaced = 0;
++  if (++replaced <= 8 || replaced % 2000 == 0) {
++    Log.info("zfreeze plane rejected: {} ({} so far); flat far depth written instead", why, replaced);
++  }
++  g_gxState.zFreezePlane = {0.f, 0.f, 0.f, 0.f};
++  ++g_gxState.zFreezePlaneGen;
++}
++} // namespace
++
+ void update_zfreeze_plane() noexcept {
+   auto& z = sZRef;
+   if (!z.pending) {
+@@ -777,6 +814,7 @@ void update_zfreeze_plane() noexcept {
+   for (u32 i = 0; i < 3; ++i) {
+     Vec4<float> pos;
+     if (!layout_position(z.layout, z.verts.data() + i * z.vtxSize, pos)) {
++      zfreeze_plane_flat("vertex unreadable");
+       return;
+     }
+     const Vec4<float> mv = transform(z.mtx[i], pos);
+@@ -789,23 +827,34 @@ void update_zfreeze_plane() noexcept {
+       clip[2] = std::clamp(clip[3] * z.depthBase + clip[2] * z.depthRange, 0.0, clip[3]);
+     }
+     if (clip[3] == 0.0) {
++      zfreeze_plane_flat("w == 0");
+       return;
+     }
+     const double invW = 1.0 / clip[3];
+     sx[i] = z.vp.left + (clip[0] * invW + 1.0) * 0.5 * z.vp.width;
+     sy[i] = z.vp.top + (1.0 - clip[1] * invW) * 0.5 * z.vp.height;
+     sz[i] = clip[2] * invW;
++    // RL-NX: a w this small is what turned the plane into 1e26 - the reference triangle was all but at the eye.
++    if (!std::isfinite(sx[i]) || !std::isfinite(sy[i]) || !std::isfinite(sz[i]) || std::fabs(invW) > 1e6) {
++      zfreeze_plane_flat("vertex off the screen or w near 0");
++      return;
++    }
+   }
+   // depth = a * x + b * y + c through the three screen-space vertices
+   const double dx1 = sx[1] - sx[0], dy1 = sy[1] - sy[0], dz1 = sz[1] - sz[0];
+   const double dx2 = sx[2] - sx[0], dy2 = sy[2] - sy[0], dz2 = sz[2] - sz[0];
+   const double det = dx1 * dy2 - dx2 * dy1;
+   if (det == 0.0 || !std::isfinite(det)) {
+-    return; // degenerate: keep the previous plane
++    zfreeze_plane_flat("degenerate reference triangle");
++    return;
+   }
+   const double a = (dz1 * dy2 - dz2 * dy1) / det;
+   const double b = (dx1 * dz2 - dx2 * dz1) / det;
+   const double c = sz[0] - a * sx[0] - b * sy[0];
++  if (!zfreeze_plane_sane(a, b, c)) {
++    zfreeze_plane_flat("slope or offset out of range");
++    return;
++  }
+   g_gxState.zFreezePlane = {static_cast<float>(a), static_cast<float>(b), static_cast<float>(c), 0.f};
+   ++g_gxState.zFreezePlaneGen;
+ }
+@@ -1203,6 +1252,30 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+     if (sDrawCache.zFreezePlaneGen != g_gxState.zFreezePlaneGen) {
+       g_gxState.dirty |= DirtyUniform;
+     }
++    // RL-NX (R2_ZFREEZE_LOG=1): zfreeze is the only place in this pipeline that writes one constant depth
++    // across a whole quad - clamp(plane(x, y), 0, 1) at every pixel - and the RL-NX flicker's depth dumps are
++    // a single value over the picture's whole rect (9.30). This names the draws that use it and says what the
++    // plane evaluates to: a plane that clamps to 1.0 writes far depth across the viewport and every depth-tested
++    // draw after it is rejected, while the undepth-tested stars, sprites and HUD still paint - the flicker's
++    // recorded picture. Diagnostic only.
++      static const bool zfLog = getenv("R2_ZFREEZE_LOG") != nullptr;
++      if (zfLog) {
++        ++s_zfreezeDraws;
++        const auto& vp = g_gxState.renderViewport;
++        const auto& plane = g_gxState.zFreezePlane;
++        const float pa = plane.m[0], pb = plane.m[1], pc = plane.m[2];
++        const float cx = vp.left + vp.width * 0.5f;
++        const float cy = vp.top + vp.height * 0.5f;
++        const auto at = [&](float x, float y) { return std::clamp(pa * x + pb * y + pc, 0.f, 1.f); };
++        if (s_zfreezeLogged < 12 || s_zfreezeDraws % 600 == 0) {
++          ++s_zfreezeLogged;
++          Log.info("zfreeze draw {}: plane {:.4f} {:.4f} {:.4f}, viewport {}x{} at ({}, {}), gen {}", s_zfreezeDraws,
++                   pa, pb, pc, vp.width, vp.height, vp.left, vp.top, g_gxState.zFreezePlaneGen);
++          Log.info("  depth at centre ({:.0f}, {:.0f}) {:.4f}, top edge {} bottom edge {:.4f} right edge {} (1.0 = "
++                   "far under reversed depth: nothing behind it passes)",
++                   cx, cy, at(cx, cy), at(cx, vp.top), at(cx, vp.top + vp.height), at(vp.left + vp.width, cy));
++        }
++      }
+   } else if (triangles) {
+     // before any culling: the reference triangle is often drawn with GX_CULL_ALL
+     note_zfreeze_reference(fmt, verts + (vtxCount - 3) * vtxSize, vtxSize);
+diff --git a/lib/gx/fifo.cpp b/lib/gx/fifo.cpp
+index 0e7644d..8d890d7 100644
+--- a/lib/gx/fifo.cpp
++++ b/lib/gx/fifo.cpp
+@@ -6,6 +6,8 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cstring>
++#include <deque>       // RL-NX (Stage 7): frame boundaries
++#include <functional>  // RL-NX (Stage 7)
+ #include <limits>
+ #include <mutex>
+ 
+@@ -39,6 +41,39 @@ std::atomic<uint32_t> sWorkerWake{0};
+ thread::Thread sWorkerThread;
+ std::atomic<DrawDoneCallback> sDrawDoneCallback{nullptr};
+ 
++// RL-NX (Stage 7, from SFA-NX): notify only a side that is actually waiting. libstdc++'s atomic wait/notify is a
++// shared mutex + condition variable on the Switch (no futex), so every unconditional notify_all was a lock the two
++// cores fought over (SFA-NX build 2046: 3.3 ms a frame of svcArbitrateLock on the FIFO thread). The flag and the
++// value are both seq_cst, so either the waiter sees the new value or the writer sees the flag.
++std::atomic<bool> sWorkerSleeping{false};
++std::atomic<uint32_t> sProcessedWaiters{0};
++
++// RL-NX (Stage 7): frame overlap, ported from SFA-NX's Aurora (foxhollow extern/aurora/lib/gx/fifo.cpp). Without it
++// the producer (RL-NX's GX bridge worker) waited in end_frame until this thread had decoded the whole frame
++// (hardware build 14:45, level 22: 5-9 ms a frame, and the game thread then waited on the bridge worker). Now each
++// frame's commands live in their own buffer: end_frame_async hands the finished buffer over with a frame boundary
++// (a stream position plus the work that ends the frame's recording and opens the next one), and the producer goes
++// straight on writing the next frame into the other buffer. At most one boundary is pending, so a frame can be at
++// most one ahead, as the GameCube's GPU ran a frame behind its CPU. drain() still waits for everything, boundaries
++// included, so the bridge's sync points (CP reads, PE interrupts) keep their guarantee that the renderer has read
++// all guest memory behind the commands so far.
++uint8_t* sPrevData = nullptr; // previous frame's commands (guarded by sBufferMutex)
++uint32_t sPrevCapacity = 0;
++uint64_t sPrevBase = 0;
++uint32_t sPrevSize = 0;
++struct Boundary {
++  uint64_t pos;
++  std::function<void()> work;
++};
++std::deque<Boundary> sBoundaries; // guarded by sBufferMutex
++// RL-NX (Stage 7, from SFA-NX): this thread processes outside sBufferMutex (holding it made the producer's frame
++// hand-over and every buffer growth wait for the whole pass in progress). The buffer it reads is named here;
++// growing the current buffer while it is being read copies it and leaves the old copy here for this thread to free.
++const uint8_t* sProcessingData = nullptr; // guarded by sBufferMutex
++uint8_t* sRetiredData = nullptr;          // guarded by sBufferMutex
++std::atomic<uint64_t> sBoundariesQueued{0};
++std::atomic<uint64_t> sBoundariesDone{0};
++
+ void dispatch_draw_done() noexcept {
+   if (const auto callback = sDrawDoneCallback.load(std::memory_order_acquire); callback != nullptr) {
+     callback();
+@@ -46,48 +81,110 @@ void dispatch_draw_done() noexcept {
+ }
+ 
+ void wake_worker() noexcept {
+-  sWorkerWake.fetch_add(1, std::memory_order_release);
+-  sWorkerWake.notify_all();
++  sWorkerWake.fetch_add(1, std::memory_order_seq_cst);
++  if (sWorkerSleeping.load(std::memory_order_seq_cst)) { // RL-NX (Stage 7)
++    sWorkerWake.notify_all();
++  }
+ }
+ 
++// RL-NX (Stage 7): processes up to target, running any frame boundary the stream reaches on the way. Thread mode
++// processes outside the lock (sProcessingData); Drain/Inline run on the producer, which nothing else touches.
+ void process_to(uint64_t target, std::memory_order order) noexcept {
++  const bool threaded = sProcessingMode == ProcessingMode::Thread;
+   uint64_t processed = sProcessed.load(std::memory_order_relaxed);
+-  while (processed < target) {
++  while (true) {
+     ProcessResult result{};
++    std::function<void()> boundary;
++    uint64_t limit = target;
+     {
+-      // Inline/drain processing runs on the producer's thread: nothing to lock out
+       std::unique_lock lock{sBufferMutex, std::defer_lock};
+-      if (sProcessingMode == ProcessingMode::Thread) {
++      if (threaded) {
+         lock.lock();
+       }
+-      AURORA_ASSERT(processed >= sStreamBase && target <= sStreamBase + detail::sBufferSize,
+-                    "FIFO processing range [{}, {}) is outside buffered range [{}, {})", processed, target, sStreamBase,
+-                    sStreamBase + detail::sBufferSize);
+-      const auto start = static_cast<uint32_t>(processed - sStreamBase);
+-      const auto size = static_cast<uint32_t>(target - processed);
+-      result = process(detail::sBufferData + start, size);
++      if (!sBoundaries.empty() && sBoundaries.front().pos <= processed) {
++        boundary = std::move(sBoundaries.front().work);
++        sBoundaries.pop_front();
++      } else if (processed >= target) {
++        break;
++      } else {
++        if (!sBoundaries.empty() && sBoundaries.front().pos < limit) {
++          limit = sBoundaries.front().pos;
++        }
++        const uint8_t* data;
++        uint64_t base;
++        if (sPrevSize != 0 && processed < sPrevBase + sPrevSize) {
++          data = sPrevData;
++          base = sPrevBase;
++          limit = std::min<uint64_t>(limit, sPrevBase + sPrevSize);
++        } else {
++          AURORA_ASSERT(processed >= sStreamBase && limit <= sStreamBase + detail::sBufferSize,
++                        "FIFO processing range [{}, {}) is outside buffered range [{}, {})", processed, limit,
++                        sStreamBase, sStreamBase + detail::sBufferSize);
++          data = detail::sBufferData;
++          base = sStreamBase;
++        }
++        if (threaded) {
++          sProcessingData = data;
++          lock.unlock();
++        }
++        result = process(data + static_cast<uint32_t>(processed - base), static_cast<uint32_t>(limit - processed));
++        if (threaded) {
++          lock.lock();
++          sProcessingData = nullptr;
++          if (sRetiredData != nullptr) {
++            free(sRetiredData);
++            sRetiredData = nullptr;
++          }
++        }
++      }
+     }
+-    AURORA_ASSERT(result.bytesProcessed > 0 && result.bytesProcessed <= target - processed,
++    if (boundary) {
++      boundary();
++      sBoundariesDone.fetch_add(1, std::memory_order_seq_cst);
++      if (threaded) {
++        sBoundariesDone.notify_all();
++      }
++      continue;
++    }
++    AURORA_ASSERT(result.bytesProcessed > 0 && result.bytesProcessed <= limit - processed,
+                   "FIFO processor made invalid progress: processed {} of {} remaining bytes", result.bytesProcessed,
+-                  target - processed);
++                  limit - processed);
+     if (result.drawDone) {
+       dispatch_draw_done();
+     }
+     processed += result.bytesProcessed;
+-    sProcessed.store(processed, order);
+-    if (sProcessingMode == ProcessingMode::Thread) {
++    sProcessed.store(processed, order == std::memory_order_relaxed ? order : std::memory_order_seq_cst);
++    if (threaded && sProcessedWaiters.load(std::memory_order_seq_cst) != 0) { // RL-NX (Stage 7)
+       sProcessed.notify_all();
+     }
+   }
+ }
+ 
++// RL-NX (Stage 7): true while a frame boundary queued by end_frame_async has not run yet on the FIFO thread.
++bool boundaries_pending() noexcept {
++  return sBoundariesDone.load(std::memory_order_acquire) != sBoundariesQueued.load(std::memory_order_relaxed);
++}
++
++// RL-NX (Stage 7): waits until every queued frame boundary has run (the previous frame is recorded and submitted).
++void wait_boundaries() noexcept {
++  const uint64_t queued = sBoundariesQueued.load(std::memory_order_relaxed);
++  uint64_t done = sBoundariesDone.load(std::memory_order_acquire);
++  while (done != queued) {
++    sBoundariesDone.wait(done, std::memory_order_acquire);
++    done = sBoundariesDone.load(std::memory_order_acquire);
++  }
++}
++
+ void worker_main(std::stop_token token) noexcept {
+-  std::stop_callback wakeOnStop{token, wake_worker};
++  std::stop_callback wakeOnStop{token, [] {
++                                  sWorkerWake.fetch_add(1, std::memory_order_seq_cst);
++                                  sWorkerWake.notify_all();
++                                }};
+   while (true) {
+     const uint32_t event = sWorkerWake.load(std::memory_order_acquire);
+     const uint64_t processed = sProcessed.load(std::memory_order_relaxed);
+     const uint64_t published = sPublished.load(std::memory_order_acquire);
+-    if (published != processed) {
++    if (published != processed || boundaries_pending()) {
+       process_to(published, std::memory_order_release);
+       continue;
+     }
+@@ -95,7 +192,13 @@ void worker_main(std::stop_token token) noexcept {
+     if (token.stop_requested()) {
+       break;
+     }
+-    sWorkerWake.wait(event, std::memory_order_acquire);
++    // RL-NX (Stage 7): announce the sleep, then check once more for work published meanwhile (sWorkerSleeping)
++    sWorkerSleeping.store(true, std::memory_order_seq_cst);
++    if (sPublished.load(std::memory_order_seq_cst) == sProcessed.load(std::memory_order_relaxed) &&
++        !boundaries_pending() && !token.stop_requested()) {
++      sWorkerWake.wait(event, std::memory_order_acquire);
++    }
++    sWorkerSleeping.store(false, std::memory_order_relaxed);
+   }
+ }
+ 
+@@ -142,6 +245,18 @@ void init(ProcessingMode mode) {
+   sPublished.store(0, std::memory_order_relaxed);
+   sProcessed.store(0, std::memory_order_relaxed);
+   sWorkerWake.store(0, std::memory_order_relaxed);
++  // RL-NX (Stage 7): the second buffer and the boundary queue
++  free(sPrevData);
++  sPrevData = nullptr;
++  free(sRetiredData);
++  sRetiredData = nullptr;
++  sProcessingData = nullptr;
++  sPrevCapacity = 0;
++  sPrevBase = 0;
++  sPrevSize = 0;
++  sBoundaries.clear();
++  sBoundariesQueued.store(0, std::memory_order_relaxed);
++  sBoundariesDone.store(0, std::memory_order_relaxed);
+ 
+   start_worker();
+ }
+@@ -155,6 +270,40 @@ void end_frame() noexcept {
+   clear_draw_cache(); // command_processor
+ }
+ 
++// RL-NX (Stage 7): the producer's frame is over but its end runs later, on the FIFO thread (end_frame_async)
++void set_frame_inactive() noexcept { sFrameActive = false; }
++
++// RL-NX (Stage 7, from SFA-NX): hands the frame written so far to the FIFO thread together with `work`, which runs
++// there once every command before it has been processed, and gives the producer the other buffer for the next frame.
++void end_frame_async(std::function<void()> work) {
++  // One frame in flight: the previous frame's boundary must have run, so its buffer is free again.
++  wait_boundaries();
++  const uint64_t target = sStreamBase + detail::sBufferSize;
++  {
++    std::lock_guard lock{sBufferMutex};
++    sBoundaries.push_back({target, std::move(work)});
++    uint8_t* spare = sPrevData;
++    uint32_t spareCapacity = sPrevCapacity;
++    if (spare == nullptr) {
++      spareCapacity = detail::sBufferCapacity;
++      spare = static_cast<uint8_t*>(malloc(spareCapacity));
++      AURORA_ASSERT(spare != nullptr, "fifo::end_frame_async: failed to allocate {} bytes", spareCapacity);
++    }
++    sPrevData = detail::sBufferData;
++    sPrevCapacity = detail::sBufferCapacity;
++    sPrevBase = sStreamBase;
++    sPrevSize = detail::sBufferSize;
++    detail::sBufferData = spare;
++    detail::sBufferCapacity = spareCapacity;
++    detail::sBufferSize = 0;
++    sStreamBase = target;
++  }
++  sBoundariesQueued.fetch_add(1, std::memory_order_seq_cst);
++  sPendingDraws = 0;
++  sPublished.store(target, std::memory_order_seq_cst);
++  wake_worker();
++}
++
+ void write_data_grow(const void* data, uint32_t length) {
+   const uint64_t needed64 = static_cast<uint64_t>(detail::sBufferSize) + length;
+   AURORA_ASSERT(needed64 <= std::numeric_limits<uint32_t>::max(), "fifo::write_data: buffer size overflow");
+@@ -163,6 +312,16 @@ void write_data_grow(const void* data, uint32_t length) {
+   const auto newCapacity = static_cast<uint32_t>(
+       std::min<uint64_t>(std::max(doubledCapacity, needed64), std::numeric_limits<uint32_t>::max()));
+   const auto grow = [newCapacity] {
++    // RL-NX (Stage 7): the FIFO thread reads this buffer outside the lock: copy, and let it free the old one
++    if (detail::sBufferData != nullptr && detail::sBufferData == sProcessingData) {
++      auto* fresh = static_cast<uint8_t*>(malloc(newCapacity));
++      AURORA_ASSERT(fresh != nullptr, "fifo::write_data: failed to allocate {} bytes", newCapacity);
++      AURORA_ASSERT(sRetiredData == nullptr, "fifo::write_data: a retired buffer is still pending");
++      std::memcpy(fresh, detail::sBufferData, detail::sBufferSize);
++      sRetiredData = detail::sBufferData;
++      detail::sBufferData = fresh;
++      return;
++    }
+     auto* resized = static_cast<uint8_t*>(realloc(detail::sBufferData, newCapacity));
+     AURORA_ASSERT(resized != nullptr, "fifo::write_data: failed to allocate {} bytes", newCapacity);
+     detail::sBufferData = resized;
+@@ -186,7 +345,7 @@ void publish() noexcept {
+   const uint64_t target = sStreamBase + detail::sBufferSize;
+   if (target > sPublished.load(std::memory_order_relaxed)) {
+     sPendingDraws = 0;
+-    sPublished.store(target, std::memory_order_release);
++    sPublished.store(target, std::memory_order_seq_cst); // RL-NX (Stage 7): seq_cst for the sleep handshake
+     if (sProcessingMode == ProcessingMode::Thread) {
+       wake_worker();
+     } else {
+@@ -242,6 +401,10 @@ bool in_display_list() { return detail::sInDisplayList; }
+ 
+ void drain() {
+   if (detail::sBufferSize == 0) {
++    // RL-NX (Stage 7): nothing new, but a frame handed over by end_frame_async may still be running
++    if (sProcessingMode == ProcessingMode::Thread) {
++      wait_boundaries();
++    }
+     return;
+   }
+ 
+@@ -255,16 +418,18 @@ void drain() {
+     process_to(target, std::memory_order_relaxed);
+     break;
+   case ProcessingMode::Thread: {
+-    sPublished.store(target, std::memory_order_release);
++    sPublished.store(target, std::memory_order_seq_cst);
+     wake_worker();
+ 
+-    uint64_t processed = sProcessed.load(std::memory_order_acquire);
+-    if (processed < target) {
+-      do {
+-        sProcessed.wait(processed, std::memory_order_acquire);
+-        processed = sProcessed.load(std::memory_order_acquire);
+-      } while (processed < target);
++    // RL-NX (Stage 7): registered as a waiter so the FIFO thread notifies (sProcessedWaiters)
++    sProcessedWaiters.fetch_add(1, std::memory_order_seq_cst);
++    uint64_t processed = sProcessed.load(std::memory_order_seq_cst);
++    while (processed < target) {
++      sProcessed.wait(processed, std::memory_order_acquire);
++      processed = sProcessed.load(std::memory_order_acquire);
+     }
++    sProcessedWaiters.fetch_sub(1, std::memory_order_relaxed);
++    wait_boundaries();
+     break;
+   }
+   }
+@@ -273,6 +438,7 @@ void drain() {
+     std::lock_guard lock{sBufferMutex};
+     sStreamBase = target;
+     detail::sBufferSize = 0;
++    sPrevSize = 0; // RL-NX (Stage 7): the previous frame's buffer is processed too
+   }
+   sPendingDraws = 0;
+ }
+@@ -284,9 +450,13 @@ void clear_buffer() {
+   const uint64_t processed = sProcessed.load(std::memory_order_acquire);
+   AURORA_ASSERT(sPublished.load(std::memory_order_acquire) == processed,
+                 "fifo::clear_buffer: published commands are still pending");
++  if (sProcessingMode == ProcessingMode::Thread) {
++    wait_boundaries(); // RL-NX (Stage 7)
++  }
+   std::lock_guard lock{sBufferMutex};
+   sStreamBase = processed;
+   detail::sBufferSize = 0;
++  sPrevSize = 0; // RL-NX (Stage 7)
+   sPendingDraws = 0;
+ }
+ 
+diff --git a/lib/gx/fifo.hpp b/lib/gx/fifo.hpp
+index c7a319a..457875a 100644
+--- a/lib/gx/fifo.hpp
++++ b/lib/gx/fifo.hpp
+@@ -3,6 +3,7 @@
+ #include "../internal.hpp"
+ 
+ #include <cstring>
++#include <functional>  // RL-NX (Stage 7): end_frame_async
+ 
+ namespace aurora::gx::fifo {
+ 
+@@ -31,6 +32,11 @@ void shutdown();
+ 
+ void begin_frame() noexcept;
+ void end_frame() noexcept;
++// RL-NX (Stage 7): frame overlap (fifo.cpp). set_frame_inactive ends the producer's frame without draining;
++// end_frame_async queues `work` to run on the FIFO thread after the frame's commands and gives the producer a
++// fresh buffer for the next frame (Thread mode only).
++void set_frame_inactive() noexcept;
++void end_frame_async(std::function<void()> work);
+ 
+ // Out-of-line slow path: grows internal buffer then appends data
+ void write_data_grow(const void* data, uint32_t length);
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+index 3e8ded5..9d78771 100644
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -834,6 +834,13 @@ auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8
+   } else if (diffFn == GX_DF_CLAMP) {
+     lightDiffFn = "max(0.0, dot(ldir, mv_nrm))"sv;
+   }
++  // RL-NX: a diffuse function outside the three GX defines one is not one of them and left lightDiffFn
++  // empty, so the emitted shader read "var diff = ;", Tint rejected it, the whole pipeline failed to build
++  // and the draw (and, once the failed pipeline took the boot down with it, the rest of the frame) was lost.
++  // Treat any such value as the no-diffuse case rather than emitting invalid WGSL.
++  if (lightDiffFn.empty()) {
++    lightDiffFn = "1.0"sv;
++  }
+   return fmt::format(R"""(
+     {{
+       var lighting = {5};
+diff --git a/lib/gx/texture.cpp b/lib/gx/texture.cpp
+index a6cff84..2e47b79 100644
+--- a/lib/gx/texture.cpp
++++ b/lib/gx/texture.cpp
+@@ -17,6 +17,7 @@
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <optional>
+ #include <utility>
+@@ -715,6 +716,15 @@ gfx::TextureHandle resolve_static_palette_texture(const GXTexObj_& obj, const GX
+ }
+ 
+ void end_frame() noexcept {
++  // RL-NX: R2_COPY_CACHE_MB / R2_CONTENT_CACHE_MB (PERF_HANDOFF 9.8). The defaults - copy cache 64 MiB with
++  // 32 idle frames and a sweep every 16 - are the first thing to rule out for streamed art that is uploaded
++  // every frame: an evicted copy texture is a draw that samples nothing. R2_STRICT raises both.
++  static bool budgetsApplied = false;
++  if (!budgetsApplied) {
++    budgetsApplied = true;
++    if (const char* v = std::getenv("R2_COPY_CACHE_MB")) s_copyCache.set_budget(uint64_t(std::atoll(v)) << 20);
++    if (const char* v = std::getenv("R2_CONTENT_CACHE_MB")) s_contentCache.set_budget(uint64_t(std::atoll(v)) << 20);
++  }
+   const auto streamingStats = gfx::texture_replacement::process_streaming();
+   s_stats.pendingLoads = streamingStats.pendingLoads;
+   s_stats.publishes = streamingStats.publishes;
+diff --git a/tests/gx_fifo_test.cpp b/tests/gx_fifo_test.cpp
+index f897896..b625e72 100644
+--- a/tests/gx_fifo_test.cpp
++++ b/tests/gx_fifo_test.cpp
+@@ -3928,3 +3928,90 @@ TEST_F(GXFifoTest, Composite_TevSetup) {
+   EXPECT_EQ(g_gxState.tevStages[0].colorPass.d, GX_CC_TEXC);
+   EXPECT_EQ(g_gxState.tevStages[0].alphaPass.d, GX_CA_TEXA);
+ }
++
++// --- RL-NX: the title page's recorded state (Dolphin FIFO .dff, 3.dff frame 1) ---
++//
++// The title page's backdrop is not a textured quad: frame 1 of 3.dff draws 45 untextured quads
++// (position attribute INDEX8 into a 12 byte stride array, a direct RGBA8 colour in CLR1, so one
++// vertex is 5 bytes) under an orthographic projection with no translation, and with position
++// matrix index 0 - which the game writes through XF 0x1018, not CP 0x30. These are the exact words
++// the recording carries: the projection must decode so that the vertex space is centred on the
++// screen (+/-320, +/-240 -> +/-1), the matrix index must land on 0, and a quad in the recorded
++// attribute layout must still reach the draw call.
++namespace aurora::gfx {
++extern gx::DrawData g_testLastDraw;
++}
++
++namespace {
++std::vector<u8> xf_write(u16 addr, std::initializer_list<u32> words) {
++  std::vector<u8> bytes;
++  bytes.push_back(GX_LOAD_XF_REG);
++  const u32 header = (static_cast<u32>(words.size()) - 1) << 16 | addr;
++  for (int shift = 24; shift >= 0; shift -= 8) {
++    bytes.push_back(static_cast<u8>(header >> shift));
++  }
++  for (const u32 word : words) {
++    for (int shift = 24; shift >= 0; shift -= 8) {
++      bytes.push_back(static_cast<u8>(word >> shift));
++    }
++  }
++  return bytes;
++}
++} // namespace
++
++TEST_F(GXFifoTest, TitlePage2D_RecordedState_PlacesQuadInPixelSpace) {
++  // 3.dff frame 1, the projection in force at the first of the 45 quads: XF 0x1020-0x1026 =
++  // 0x3B4CCCCD, 0x80000000, 0x3B888889, 0x80000000, 0xBA83126F, 0xBF800000, 0x00000001
++  // (orthographic, 2/640 and -2/480, no translation, z scale -1/1000).
++  auto recorded = xf_write(0x1020, {0x3B4CCCCDu, 0x80000000u, 0x3B888889u, 0x80000000u, 0xBA83126Fu, 0xBF800000u,
++                                   0x00000001u});
++  // 3.dff frame 1: XF 0x1018 = 0x3CF3CF00 - position matrix 0.
++  const auto matrixIndex = xf_write(0x1018, {0x3CF3CF00u});
++  recorded.insert(recorded.end(), matrixIndex.begin(), matrixIndex.end());
++
++  reset_gx_state();
++  decode_fifo(recorded);
++
++  EXPECT_EQ(g_gxState.projType, GX_ORTHOGRAPHIC);
++  EXPECT_EQ(g_gxState.currentPnMtx, 0u);
++  EXPECT_FLOAT_EQ(g_gxState.proj.m0[0], 2.0f / 640.0f);
++  EXPECT_FLOAT_EQ(g_gxState.proj.m0[3], 0.0f);
++  EXPECT_FLOAT_EQ(g_gxState.proj.m1[1], -2.0f / 480.0f);
++  EXPECT_FLOAT_EQ(g_gxState.proj.m1[3], 0.0f);
++  EXPECT_FLOAT_EQ(g_gxState.proj.m3[3], 1.0f);
++
++  const auto clipX = [](f32 x) { return g_gxState.proj.m0[0] * x + g_gxState.proj.m0[3]; };
++  const auto clipY = [](f32 y) { return g_gxState.proj.m1[1] * y + g_gxState.proj.m1[3]; };
++  EXPECT_NEAR(clipX(-320.0f), -1.0f, 1e-5f);
++  EXPECT_NEAR(clipX(0.0f), 0.0f, 1e-5f);
++  EXPECT_NEAR(clipX(320.0f), 1.0f, 1e-5f);
++  EXPECT_NEAR(clipY(-240.0f), 1.0f, 1e-5f);
++  EXPECT_NEAR(clipY(0.0f), 0.0f, 1e-5f);
++  EXPECT_NEAR(clipY(240.0f), -1.0f, 1e-5f);
++
++  // The recorded attribute layout: VCD 0x00001400/0x00000002 (pos INDEX8, CLR1 direct), a position
++  // array with a 12 byte stride, so one vertex is 5 bytes (1 index + 4 colour) and four vertices
++  // of a quad fill 20 bytes, as the recording's draw commands do.
++  GXClearVtxDesc();
++  GXSetVtxDesc(GX_VA_POS, GX_INDEX8);
++  GXSetVtxDesc(GX_VA_CLR1, GX_DIRECT);
++  GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
++  GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR1, GX_CLR_RGBA, GX_RGBA8, 0);
++  const f32 positions[4][3] = {{-320.0f, -240.0f, 0.0f}, {320.0f, -240.0f, 0.0f}, {320.0f, 240.0f, 0.0f},
++                               {-320.0f, 240.0f, 0.0f}};
++  GXSetArray(GX_VA_POS, positions, sizeof(positions), 12, false);
++  decode_fifo(capture_fifo());
++
++  aurora::gfx::g_testDrawCount = 0;
++  GXBegin(GX_QUADS, GX_VTXFMT0, 4);
++  for (u32 i = 0; i < 4; ++i) {
++    GXPosition1x8(static_cast<u8>(i));
++    GXColor4u8(255, 255, 255, 255);
++  }
++  GXEnd();
++  decode_fifo(capture_fifo());
++
++  EXPECT_EQ(aurora::gfx::g_testDrawCount, 1u);
++  EXPECT_EQ(aurora::gfx::g_testLastDraw.vtxCount, 4u);
++  EXPECT_EQ(aurora::gfx::g_testLastDraw.indexCount, 6u);
++}

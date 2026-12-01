@@ -17,9 +17,31 @@ u64 frames();                      // frames presented
 // read back asynchronously (gx_bridge.cpp efbPeekZ); 0 until the first result arrives
 u32 efbPeekZ(u32 x, u32 y);
 std::string stats();               // Aurora's per-frame statistics
+// RL-NX: how many draw calls the guest has asked Aurora for, counted since boot. Unchanged for
+// whole seconds it means the guest has stopped submitting - a black screen, not a slow frame.
+u64 drawCalls();
 
 // menu.cpp: the settings menu (F1 or the controller's Back/Select button)
 void menuEvent(const void* sdlEvent);  // every SDL event (opens/closes the menu)
+// RL-NX: the - menu's switch for the per-frame counters (one [stats] line per 60 frames), the same switch
+// as R2_STATS=1 without the restart.
+void setStatsEnabled(bool on);
+// RL-NX (9.53): the - menu's GX THREAD row - GX commands decoded on the bridge worker (gx_bridge.cpp)
+void setBridgeThread(bool on);
+bool bridgeThreadOn();
+// RL-NX (9.57): the - menu's GP THREAD row - the CP stream split on the bridge worker, PE events asynchronous
+void setGpThread(bool on);
+void setGpRaw(bool on);  // RL-NX (Stage 6): the - menu's GP RAW row (the worker splits the raw CP bytes)
+void setAsyncVblank(bool on);  // RL-NX (audit 2026-11-27): the - menu's ASYNC VBLANK row (no per-vblank bridge drain)
+bool asyncVblankOn();
+void setCpLag(bool on);  // RL-NX (Stage 11): the - menu's CP LAG row (CP reads report the worker's progress)
+void setHdTextures(bool on);  // RL-NX (Stage 12): the - menu's HD TEXTURES row (sdmc:/switch/RogueLeader-NX/mods/hd)
+bool hdTexturesOn();
+void setHdLimit(bool on);     // RL-NX (Stage 12): the - menu's HD TEX 2048 row (top mips above 2048 px dropped)
+bool hdLimitOn();
+bool cpLagOn();
+bool gpRawOn();
+bool gpThreadOn();
 void menuDraw();                       // inside a frame, before it ends (ImGui)
 // menu.cpp: the startup screen while shaders compile and textures prefetch (inside a frame)
 void drawShaderProgress(u32 done, u32 total, u64 texDone, u64 texTotal, u64 texBytes);

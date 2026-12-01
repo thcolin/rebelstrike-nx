@@ -63,6 +63,12 @@ struct Settings {
     bool gameDither = false;
     int fps = 60;  // 60, 90, 120 or 144: the emulated retrace rate
     bool showFps = false;
+    // RL-NX: the on-screen diagnostics, toggled while the game runs from the menu's PERF page (`-` opens the
+    // menu on the Switch). statsLine: the renderer's per-frame counters - one [stats] line per 60 frames with
+    // the draws, the texture binds and the frame's hashing split (PERF_HANDOFF 9.49). profiler: the 1 kHz
+    // sampling profiler (switch/src/prof_switch.cpp), which writes logs/profile-NNN.txt while it runs.
+    bool statsLine = false;
+    bool profiler = false;
     // Multisample anti-aliasing: 1 (off) or 4 samples (WebGPU allows no other count); Aurora sets
     // it up when it starts, so a change applies from the next start
     int msaa = 1;

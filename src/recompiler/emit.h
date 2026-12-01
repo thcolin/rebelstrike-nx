@@ -1,4 +1,5 @@
 #pragma once
+#include <set>
 #include <string>
 
 #include "analysis.h"
@@ -19,6 +20,12 @@ private:
     bool fp63(u32 w, std::string& o) const;
     bool ps(const Function& f, u32 pc, u32 w, std::string& o) const;
     static bool writeFile(const std::string& path, const std::string& text);
+
+    // RL-NX: one emitted statement, with the register-locals spill/reload markers around it.
+    // RL-NX (9.55, locals v2): no dirty tracking any more - the spill set is the function's whole written set,
+    // filled in once the body is complete (see function()).
+    void out(std::string& o, const std::string& s) const;
+    static bool canClobber(const std::string& s);  // the call may change guest registers
 
     const Image& img_;
     const Analysis& an_;

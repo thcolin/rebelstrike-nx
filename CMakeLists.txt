@@ -202,6 +202,7 @@ set(R2_RUNTIME_SOURCES
     src/runtime/vm.cpp
     src/runtime/interp.cpp
     src/runtime/profiler.cpp
+    src/runtime/perfmon.cpp  # RL-NX: PERF LOG counters (perfmon.h)
     src/runtime/audio.cpp
     src/runtime/hle_musyx.cpp
     src/common/disc_image.cpp
@@ -227,6 +228,10 @@ set(R2_RUNTIME_SOURCES
     src/runtime/achievements.cpp
     src/runtime/http.cpp
     src/runtime/update.cpp)
+# RL-NX: matrix natives and .movie frames hook Rogue Leader's functions (config/GSWE64/hooks.txt).
+if(R2_GAME STREQUAL "GSWE64")
+    list(APPEND R2_RUNTIME_SOURCES src/runtime/hle_mtx.cpp src/runtime/hle_movie.cpp)
+endif()
 if(ANDROID)
     add_library(red_two SHARED ${R2_RUNTIME_SOURCES})
     set_target_properties(red_two PROPERTIES OUTPUT_NAME main)  # libmain.so, what SDLActivity loads

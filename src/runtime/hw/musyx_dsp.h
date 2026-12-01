@@ -9,6 +9,8 @@ namespace rt {
 // A CPU->DSP mail while the ucode runs. Returns true with the DSP's answer in `reply` when a
 // command list was processed (the caller posts it with a DSP interrupt).
 bool musyxDspMail(u32 mail, u32& reply);
+bool musyxFastOn();  // RL-NX (audit 2026-11-27): DSP FAST (bit-exact resampler with the voice in locals)
+void musyxSetFast(bool on);
 std::string musyxDspStats();  // lists and voice frames since the last call
 // The discrete channels of an output block the DSP wrote (5.1 / 7.1 output), found by the AI
 // DMA's stereo data (nullptr: not one of the last few blocks, or not 160 frames): per frame
@@ -20,6 +22,7 @@ u8* aramBase();  // hw.cpp: the 16 MiB of ARAM
 void aiTraceEvent(char kind, u32 v);  // hw.cpp: R2_AI_LOG's audio event trail
 
 namespace audio {
+void shutdown();  // RL-NX (2026-11-27): Switch relaunch (audio_switch.cpp)
 void init();  // host audio output (SDL3); R2_NO_AUDIO=1 for none, R2_AUDIO_DUMP=<file.wav>
 // One AI DMA block as it starts playing: big-endian 16-bit stereo frames.
 void push(const u8* data, u32 frames, u32 rate);

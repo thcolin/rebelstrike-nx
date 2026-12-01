@@ -95,3 +95,9 @@
 7FCB9544 CraftMask               # (mission r3, game mode r4 = [0x7FDE8258]) the craft a mission's hangar offers (bit per craft class): the craft code bits of +0x658 become a mask at r13-19980, then per-mission rules with the pilot's medals (AllMissionsMedal, MissionMedal). Found from the only reader of +0x658 bit 0x400 (a craft code's bit)
 7FCB9458 AllMissionsMedal        # (bonus too r3, level r4) every main (10) or every (17) mission's medal byte (pilot +12 + mission) at least r4 (missions 13/14 not counted); only the craft code calls it
 7FCB94E4 MissionMedal            # (mission r3, level r4) that mission's medal byte at least r4 (13/14: always); only the craft code calls it
+7FC90610 PSMTXConcat             # RL-NX (Stage 9): (ab r3, a r4, b r5) 3x4 concat in paired singles; unit constant {0, 1} at 0x800A8D10. Native in src/runtime/hle_mtx.cpp
+7FC8F9F0 PSMTXMultVec            # RL-NX (Stage 9): (dst r3, m r4, src r5) dst = m * (src, 1). Native in hle_mtx.cpp
+80055DA0 MovieFrame512           # RL-NX (Stage 10): (decoder ctx r3, Y r4, Cb r5, Cr r6) decodes a whole 512-wide .movie JPEG frame into GX I8 tiled planes (MCU rows through 0x80055F60; ctx from 0x8005481C: +0x0C frame start, +0x6C entropy start, +0x70/+0x72 SOF w/h). Native in src/runtime/hle_movie.cpp
+80055E30 MovieFrame640           # RL-NX (Stage 10): the same for 640-wide frames (IDCT 0x80057970). Native in hle_movie.cpp
+80055EC0 MovieFrameAny           # RL-NX (Stage 10): the same for other widths (r7 = width; IDCT 0x80059380). Native in hle_movie.cpp
+7FC904DC PSMTXInvRigid           # RL-NX (Stage 9): (dst r3, src r4) copy, transpose the 3x3, translation = -(R^T t). Native in hle_mtx.cpp

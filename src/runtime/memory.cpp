@@ -1,3 +1,6 @@
+// RL-NX: on the Switch this whole file is replaced by memory_switch.cpp: Horizon has no mmap, no
+// fixed 4 GiB reservation and no user page faults. Everything below is the Windows/Linux model.
+#if !defined(__SWITCH__)
 // Guest address space: one 4 GiB host reservation, guest address a at g_base + a
 // (MEM1 and its heap extension twice, the locked cache; the VM region is translated, see vm.cpp).
 //
@@ -389,3 +392,5 @@ void memLoadState(state::Reader& r) {
 }
 
 }  // namespace rt
+
+#endif  // !defined(__SWITCH__)  (RL-NX: see memory_switch.cpp)

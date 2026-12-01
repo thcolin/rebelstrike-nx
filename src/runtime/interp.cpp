@@ -18,6 +18,11 @@
 #include <set>
 
 namespace rt {
+// RL-NX (PERF_PLAN phase 0b-ii): the oracle test runs one guest function here and must not hang on a
+// body that never returns; interpretBounded sets the limit and reads back whether it was hit.
+u64 g_interpLimit = 0;
+bool g_interpHitLimit = false;
+
 
 namespace {
 
@@ -56,8 +61,12 @@ void call(Ctx& c, u32 target);
 // One guest function: runs until it returns (blr) or tail-calls out.
 void run(Ctx& c, u32 pc) {
     for (u64 steps = 0;; steps++) {
+        if (g_interpLimit && steps >= g_interpLimit) { g_interpHitLimit = true; return; }
         if ((steps & 0x3FF) == 0) poll(c, pc);
-        const u32 w = rd32(pc);
+        // RL-NX (9.55): inside an oracle probe, VM-module code comes from the oracle's pristine copy (the pager
+        // keeps most of those pages out of memory; the recompiled code never needs them resident)
+        u32 w;
+        if (!(g_oracleIo && oracleCode(pc, w))) w = rd32(pc);
         const u32 D = fD(w), A = fA(w), B = fB(w), C = fC(w);
         auto& r = c.r;
         auto& f = c.f;
@@ -510,6 +519,14 @@ static void snapshotInterpreted(Ctx& c, u32 addr) {
         logf("interp", "saved %s: %u bytes from %08X (r2 %08X, r13 %08X, lr %08X)", name, len, lo | 0x80000000u, u32(c.r[2]),
              u32(c.r[13]), c.lr);
     }
+}
+
+// RL-NX: run one guest function under the interpreter with a step limit (oracle test, oracle.cpp).
+void interpretBounded(Ctx& c, u32 addr, u64 limit) {
+    g_interpLimit = limit;
+    g_interpHitLimit = false;
+    run(c, addr);
+    g_interpLimit = 0;
 }
 
 void interpret(Ctx& c, u32 addr) {

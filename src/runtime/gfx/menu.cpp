@@ -63,6 +63,13 @@
 #define kSeries "ROGUE SQUADRON II"
 #endif
 
+#ifdef __SWITCH__
+// RL-NX: the PERF page's profiler switches (switch/src/prof_switch.cpp, the Switch build's 1 kHz sampler).
+extern "C" void rlProfSetEnabled(int on);
+extern "C" int rlProfEnabled(void);
+extern "C" void rlProfStartFor(int seconds);
+#endif
+
 namespace rt::gfx {
 namespace {
 
@@ -220,8 +227,10 @@ bool padTest() {
     return on;
 }
 
-enum Section { Display, Gameplay, Audio, Controls, Cheats, Achievements, Mods, SectionCount };
-const char* const kSectionNames[SectionCount] = {"DISPLAY", "GAMEPLAY", "AUDIO", "CONTROLS", "CHEATS", "ACHIEVEMENTS", "MODS"};
+// RL-NX: PERF is the port's own page - the run-time diagnostics (frame rate, the [stats] counters, the
+// profiler) switched on and off in game, rather than with a boot.cfg variable and a restart.
+enum Section { Display, Gameplay, Audio, Controls, Cheats, Achievements, Mods, Perf, SectionCount };
+const char* const kSectionNames[SectionCount] = {"DISPLAY", "GAMEPLAY", "AUDIO", "CONTROLS", "CHEATS", "ACHIEVEMENTS", "MODS", "PERF"};
 int s_section = 0;
 int s_rowSel[SectionCount] = {};    // each page's selected row
 int s_rowCount[SectionCount] = {};  // the rows each page had when it was last drawn
@@ -2561,6 +2570,41 @@ void tabBar() {
     ImGui::SetCursorScreenPos(ImVec2(p.x, ruleY + 14.f * s_ui));
 }
 
+// RL-NX: the PERF page. `-` (the controller's Minus / Back button) opens this menu, so every switch here is two
+// presses away while a level runs, and each takes effect at once: the frame rate and the [stats] counters are
+// read per frame, and the profiler has its own switch in the Switch build (rlProfSetEnabled).
+void pagePerf(settings::Settings& s) {
+    heading("ON SCREEN");
+    if (toggleRow("Show frame rate", s.showFps, "Frames per second in the top-left corner, updated twice a second."))
+        s_changed = true;
+    heading("LOGS");
+    if (toggleRow("Stats line", s.statsLine,
+                  "One [stats] line per 60 frames: the draws, the texture binds (changed, repeated, copy, flat) and the "
+                  "frame's hashing split in KiB. R2_STATS=1 does the same for one run."))
+        s_changed = true;
+#ifdef __SWITCH__
+    {
+        char help[220];
+        snprintf(help, sizeof help,
+                 "The 1 kHz sampling profiler: while it runs it samples the guest thread, and switch/tools/prof_report.py "
+                 "reads its report. %s.",
+                 rlProfEnabled() ? "ON NOW" : "OFF NOW");
+        if (toggleRow("Profiler", s.profiler, help)) {
+            s_changed = true;
+            rlProfSetEnabled(s.profiler ? 1 : 0);
+        }
+        if (buttonRow("Profiler report", "SAMPLE 5 SECONDS",
+                      "Samples the guest thread for five seconds, then writes logs/profile-NNN.txt - the same report "
+                      "R2_PROFILE=<seconds> writes at boot.")) {
+            rlProfStartFor(5);
+            logf("menu", "perf: profiler started for 5 s");
+        }
+    }
+#else
+    if (toggleRow("Profiler", s.profiler, "The 1 kHz profiler is switched on in a Switch build.")) s_changed = true;
+#endif
+}
+
 // returns false when the menu closed
 bool drawMenu(settings::Settings& s, float t) {
     // input first: B closes, LB / RB switch tabs, up / down move the selection
@@ -2689,6 +2733,7 @@ bool drawMenu(settings::Settings& s, float t) {
         case Cheats: pageCheats(s); break;
         case Achievements: pageAchievements(s); break;
         case Mods: pageMods(s); break;
+        case Perf: pagePerf(s); break;  // RL-NX: the run-time diagnostics
         }
         ImGui::Dummy(ImVec2(0, 8.f * s_ui));
         if (!s_browseLeft) {  // (left the folder browser mid-page: keep the MODS row to return to)

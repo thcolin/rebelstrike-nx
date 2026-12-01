@@ -69,3 +69,21 @@ hle     MawShieldPanelHit
 hle     CraftMask
 hle     AllMissionsMedal
 hle     MissionMedal
+
+# RL-NX (Stage 9): matrix natives (src/runtime/hle_mtx.cpp; - menu NATIVE MTX). "abi" marks a native that follows
+# the calling convention and reads only what its recompiled body reads, so callers keep their call-site summaries
+# (emit.cpp) instead of the full spill around an opaque hook.
+hle     PSMTXConcat
+abi     PSMTXConcat
+hle     PSMTXMultVec
+abi     PSMTXMultVec
+hle     PSMTXInvRigid
+abi     PSMTXInvRigid
+
+# RL-NX (Stage 10): .movie frames through libjpeg-turbo (src/runtime/hle_movie.cpp; - menu NATIVE MOVIE)
+hle     MovieFrame512
+abi     MovieFrame512
+hle     MovieFrame640
+abi     MovieFrame640
+hle     MovieFrameAny
+abi     MovieFrameAny

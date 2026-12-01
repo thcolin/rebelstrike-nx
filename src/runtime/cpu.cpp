@@ -12,6 +12,7 @@
 #include "runtime.h"
 #include "table.h"
 #include "hw/gx_fifo.h"
+#include "perfmon.h"  // RL-NX: PERF LOG counters (quantized psq, locked cache DMA)
 #include <string>
 
 namespace rt {
@@ -71,6 +72,23 @@ GuestFn lookupOrig(u32 addr) {
     return nullptr;
 }
 
+// RL-NX (Stage 1): ctx.h gqr0Check - the generated code treats GQR0 as plain floats; a write that says otherwise
+// means a psq op somewhere was compiled wrongly. Logged once (regenerate with R2RECOMP_GQR0=0 if it ever fires).
+void gqr0Bad(u32 v) {
+    static bool said = false;
+    if (said) return;
+    said = true;
+    logf("cpu", "GQR0 set to %08X, but the recompiled psq ops assume 0 (plain floats): regenerate with R2RECOMP_GQR0=0", v);
+}
+
+// RL-NX (Stage 11): ctx.h soCheck - the generated compares assume XER[SO] = 0 (emit.cpp g_so0). Logged once.
+void soBad(u32 v) {
+    static bool said = false;
+    if (said) return;
+    said = true;
+    logf("cpu", "XER set to %08X with SO, but the recompiled compares assume SO = 0: regenerate with R2RECOMP_SO0=0", v);
+}
+
 void dispatch(Ctx& c, u32 addr) {
     if (GuestFn f = lookupFn(addr)) [[likely]] {
         f(c);
@@ -87,11 +105,14 @@ static u32 s_ring[64];
 static volatile u32 s_ringPos;
 static std::vector<u32> s_logFns;  // R2_LOGFN=addr,addr,...
 static std::vector<u32> s_logFnLr;  // the caller filter of each (0: any)
-static u32 s_watchLo = 0, s_watchHi = 0;
+u32 g_watchLo = 0, g_watchHi = 0;  // RL-NX: ctx.h's inline store test reads the block below (RL_NX_WATCH builds)
+u8* g_watchBlock = nullptr;        // RL-NX: host base of the watched block, so any guest alias matches
+ u32 g_watchBlockLen = 0;
 static u32 s_watchValLo = 0, s_watchValHi = 0;  // R2_WATCH_VALUE: 32-bit stores of such values
 static double s_watchValFrom = 0;
 static u32 s_watchValMinAddr = 0;
 bool g_watch = false;
+static u32 s_dcbzLo = 0, s_dcbzHi = 0;  // RL-NX: R2_DCBZ, the range whose dcbz clears are logged
 
 void debugInit() {
     if (const char* v = getenv("R2_LOGFN")) {  // addr[@lr],...: @lr logs only calls returning there
@@ -104,12 +125,23 @@ void debugInit() {
         }
         if (!s_logFns.empty()) g_trace = true;
     }
+    if (const char* v = getenv("R2_DCBZ")) {  // RL-NX: whoever clears the matrix pool clears it with dcbz
+        char* end = nullptr;
+        s_dcbzLo = u32(strtoul(v, &end, 16));
+        const u32 len = end && *end == ',' ? u32(strtoul(end + 1, nullptr, 16)) : 32;
+        s_dcbzLo &= ~31u;
+        s_dcbzHi = s_dcbzLo + len;
+    }
     if (const char* v = getenv("R2_WATCH")) {
         char* end = nullptr;
-        s_watchLo = u32(strtoul(v, &end, 16));
+        const u32 lo = u32(strtoul(v, &end, 16));
         u32 len = 4;
         if (end && *end == ',') len = u32(strtoul(end + 1, nullptr, 16));
-        s_watchHi = s_watchLo + len;
+        g_watchLo = lo;
+        g_watchHi = lo + len;
+        // RL-NX: the host block lets the inline test match cached, uncached and VM-mapped writes alike.
+        g_watchBlock = physPtr(lo, len);
+        g_watchBlockLen = g_watchBlock ? len : 0;
         g_watch = true;
     }
     // R2_WATCH_VALUE=<lo>,<hi>[,<from seconds>[,<lowest address>]] (hex but the seconds): every
@@ -122,13 +154,18 @@ void debugInit() {
         if (end && *end == ',') s_watchValFrom = strtod(end + 1, &end);
         if (end && *end == ',') s_watchValMinAddr = u32(strtoul(end + 1, nullptr, 16));
         g_watch = true;
+        // RL-NX: a by-value watch has no block; let every store through to watchStore instead.
+        g_watchBlock = physPtr(0, 4);
+        g_watchBlockLen = g_watchBlock ? kGuestRamSize : 0;
     }
 }
 
 // R2_WATCH_PTR (main.cpp): the watched range follows a pointer the game keeps
 void watchSet(u32 lo, u32 len) {
-    s_watchLo = lo;
-    s_watchHi = lo + len;
+    g_watchLo = lo;
+    g_watchHi = lo + len;
+    g_watchBlock = len ? physPtr(lo, len) : nullptr;  // RL-NX: the inline test's host block
+    g_watchBlockLen = g_watchBlock ? len : 0;
     g_watch = len != 0;
 }
 
@@ -143,7 +180,11 @@ void watchStore(u32 a, u32 v, int size) {
             n++;
         }
     }
-    if (a + u32(size) <= s_watchLo || a >= s_watchHi) return;
+    // RL-NX: an RL_NX_WATCH build has already tested the block by host pointer in ctx.h (that is what makes
+    // an uncached or VM-mapped write visible), so the guest-address range must not reject it again.
+#if !defined(RL_NX_WATCH)
+    if (a + u32(size) <= g_watchLo || a >= g_watchHi) return;
+#endif
     const Ctx& c = curCtx();
     logf("watch", "store%d %08X = %08X in %s (lr %08X)", size * 8, a, v, describeAddr(c.curFn).c_str(), c.lr);
     // R2_WATCH_BT=<n>: the guest call chain with the first n stores (who got there)
@@ -169,8 +210,8 @@ void watchHost(u32 phys, u32 len, const char* who) {
             }
         }
     }
-    if (s_watchHi <= s_watchLo) return;
-    const u32 lo = s_watchLo & 0x1FFFFFFF, hi = lo + (s_watchHi - s_watchLo);
+    if (g_watchHi <= g_watchLo) return;
+    const u32 lo = g_watchLo & 0x1FFFFFFF, hi = lo + (g_watchHi - g_watchLo);
     phys &= 0x1FFFFFFF;
     if (phys + len <= lo || phys >= hi) return;
     const u8* p = physPtr(lo, 4);
@@ -289,13 +330,21 @@ void lockedCacheDma() {
     const u32 lc = l & ~0x1Fu;
     const bool load = (l >> 4) & 1;
     const u32 bytes = lines * 32;
+    RlPmScope pmTimer(RLPM_LC_DMA);  // RL-NX: PERF LOG - time and bytes of locked cache DMA
+    rl_pm.lcDmaBytes += bytes;
     // MEM_ADDR is physical; LC_ADDR is the locked cache's effective address (0xE00xxxxx).
-    u8* lcp = g_base + kLockedCache + (lc & (kLockedCacheSize - 1));
+    u8* lcp = hp(kLockedCache + (lc & (kLockedCacheSize - 1)));  // RL-NX: hp covers the Switch locked cache
     if ((lc & (kLockedCacheSize - 1)) + bytes > kLockedCacheSize) fatal("locked cache DMA past the cache: lc=%08X len=%u", lc, bytes);
     u8* mp = physPtr(mem, bytes);
     if (!mp) fatal("locked cache DMA to unmapped memory %08X (len %u)", mem, bytes);
     if (load) memcpy(lcp, mp, bytes);
-    else memcpy(mp, lcp, bytes);
+    else {
+        memcpy(mp, lcp, bytes);
+        // RL-NX: this memcpy is how the 12-slot matrix pool (00D982A0+780) is written - the SDK builds XF array
+        // data in the locked cache and DMAs it out - so neither a guest store nor dcbz is ever seen there and
+        // R2_WATCH could not name it. Report the DMA instead.
+        watchHost(mem, bytes, "locked cache DMA");
+    }
     s_spr[923] &= ~3u;  // T and F clear: done
 }
 }  // namespace
@@ -344,7 +393,7 @@ void mtspr(Ctx& c, u32 spr, u32 v) {
 }
 
 u32 mftb(Ctx&, u32 which) {
-    const u64 t = tbNow() + s_tbOffset;
+    const u64 t = g_oracleIo ? g_oracleTb : tbNow() + s_tbOffset;  // RL-NX (9.55): frozen inside an oracle probe
     return which == 269 ? u32(t >> 32) : u32(t);
 }
 
@@ -354,14 +403,26 @@ void mtmsr(Ctx& c, u32 v, u32 pc) {
     if ((v & 0x8000) && (g_irqPending || g_irqLine)) safepoint(c, pc);
 }
 
-void dcbz(Ctx&, u32 a) {
+// RL-NX: R2_DCBZ=<phys>,<len>: a dcbz whose 32-byte block overlaps that range is logged with the guest call
+// chain. The 12-slot matrix pool (00D982A0+780) is cleared at frame 226 by dcbz, which memsets the host bytes
+// directly and never reaches watchStore, so R2_WATCH cannot see the clear or anything that follows it.
+void dcbz(Ctx& c, u32 a) {
     a &= ~31u;
     if (isIo(a)) return;
+    if (s_dcbzHi && a + 32u > s_dcbzLo && a < s_dcbzHi) {
+        static int n = 0;
+        if (n++ < 12) {
+            logf("gfx", "dcbz %08X (%08X..%08X) in %s (lr %08X)", a, s_dcbzLo, s_dcbzHi,
+                 describeAddr(c.curFn).c_str(), c.lr);
+            if (const int bt = getenv("R2_DCBZ_BT") ? atoi(getenv("R2_DCBZ_BT")) : 0; bt > 0)
+                logf("gfx", "  r1 %08X %s", c.r[1], guestBacktrace().c_str());
+        }
+    }
     memset(hpw(a), 0, 32);
 }
 void dcbzl(Ctx&, u32 a) {
     a &= ~31u;
-    memset(g_base + kLockedCache + (a & (kLockedCacheSize - 1)), 0, 32);
+    memset(hp(kLockedCache + (a & (kLockedCacheSize - 1))), 0, 32);  // RL-NX: hp covers the Switch locked cache
 }
 void dcbi(Ctx&, u32) {}
 void icbi(Ctx&, u32) {}
@@ -443,6 +504,7 @@ struct QuantScales {
 static const QuantScales s_quant;
 
 void psqLoadQ(Ctx& c, u32 fd, u32 a, bool w, u32 gqr) {
+    rl_pm.psqLdQ++;  // RL-NX: PERF LOG - quantized loads leave the inline float path
     const u32 type = (gqr >> 16) & 7;
     double p0, p1 = 1.0;
     const float scale = s_quant.load[(gqr >> 24) & 0x3F];
@@ -482,6 +544,7 @@ static T quantize(double v, float scale) {
 }
 
 void psqStoreQ(Ctx& c, u32 fs, u32 a, bool w, u32 gqr) {
+    rl_pm.psqStQ++;  // RL-NX: PERF LOG - quantized stores leave the inline float path
     const u32 type = gqr & 7;
     const float scale = s_quant.store[(gqr >> 8) & 0x3F];
     const double p0 = c.f[fs], p1 = c.ps1[fs];
@@ -507,6 +570,96 @@ void psqStoreQ(Ctx& c, u32 fs, u32 a, bool w, u32 gqr) {
         if (!w) wr32(a + 4, d2s(p1));
         break;
     }
+}
+
+// RL-NX (9.55, locals v2): the quantized paths for psqLd/psqSt (ctx.h), whose FPRs are function locals. They go
+// through the existing code with FPR 0 as the carrier and put FPR 0 back, so the two paths cannot drift apart.
+// Cold: the PERF LOG counts these (psq_ld_q / psq_st_q) at a few hundred a frame.
+// RL-NX (9.57): the direct path. The movie decoder behind the intro and the level-select screen (f_80057970) moves
+// its pixels through quantized psq_st into the locked cache, and each one went psqStoreQv -> psqStoreQ -> wrSlow
+// once per element (00:56 menu profile: ~15 ms of a 67 ms frame in those three plus psqLoadQ/Qv). For an access
+// that lies inside one arena view, the locked cache or one VM page, the host pointer is found once and the pair is
+// converted and stored right there, with the same conversions as psqLoadQ/psqStoreQ (quantize, s_quant, s2d/d2s);
+// anything else (IO, a page split, a watched address) takes the old path below.
+namespace {
+inline u8* psqHostPtr(u32 a, u32 n, bool write) {
+#if defined(__SWITCH__)
+    if (inArenaN(a, n)) return arenaPtr(a);
+#endif
+    if (a - kLockedCacheBase < kLockedCacheLen && (a & (kLockedCacheLen - 1)) + n <= kLockedCacheLen)
+        return lockedCachePtr() + (a & (kLockedCacheLen - 1));
+    if (isVm(a) && !crossesPage(a, n)) return write ? vmw(a) : vmr(a);
+    return nullptr;
+}
+inline u32 psqBytes(u32 type, bool w) {
+    const u32 one = type == 4 || type == 6 ? 1 : type == 5 || type == 7 ? 2 : 4;
+    return w ? one : one * 2;
+}
+inline u16 ldBe16(const u8* p) { return u16((u16(p[0]) << 8) | p[1]); }
+inline void stBe16(u8* p, u16 v) {
+    p[0] = u8(v >> 8);
+    p[1] = u8(v);
+}
+}  // namespace
+
+void psqLoadQv(Ctx& c, u32 a, bool w, u32 gqr, double out[2]) {
+    {  // RL-NX (9.57): the direct path (see above)
+        const u32 type = (gqr >> 16) & 7;
+        if (u8* p = psqHostPtr(a, psqBytes(type, w), false)) {
+            rl_pm.psqLdQ++;
+            const float scale = s_quant.load[(gqr >> 24) & 0x3F];
+            double p0, p1 = 1.0;
+            switch (type) {
+            case 4: p0 = float(p[0]) * scale; if (!w) p1 = float(p[1]) * scale; break;
+            case 5: p0 = float(ldBe16(p)) * scale; if (!w) p1 = float(ldBe16(p + 2)) * scale; break;
+            case 6: p0 = float(s8(p[0])) * scale; if (!w) p1 = float(s8(p[1])) * scale; break;
+            case 7: p0 = float(s16(ldBe16(p))) * scale; if (!w) p1 = float(s16(ldBe16(p + 2))) * scale; break;
+            default: p0 = s2d(ld32be(p)); if (!w) p1 = s2d(ld32be(p + 4)); break;
+            }
+            out[0] = p0;
+            out[1] = p1;
+            return;
+        }
+    }
+    const double s0 = c.f[0], s1 = c.ps1[0];
+    psqLoadQ(c, 0, a, w, gqr);
+    out[0] = c.f[0];
+    out[1] = c.ps1[0];
+    c.f[0] = s0;
+    c.ps1[0] = s1;
+}
+void psqStoreQv(Ctx& c, u32 a, bool w, u32 gqr, double p0, double p1) {
+    {  // RL-NX (9.57): the direct path (see psqLoadQv)
+        const u32 type = gqr & 7, n = psqBytes(type, w);
+        u8* p = RT_WATCH_HIT(a, n) ? nullptr : psqHostPtr(a, n, true);
+        // RL-NX (Stage 4): a quantized pair into the gather pipe (the explosions' particle vertices, ~180,000 a
+        // frame at 13:28) is converted straight into the gather buffer, as the elements' wr8/wr16 would put them
+        u8* const gp = g_gpCur;
+        const bool pipe = !p && (a & 0xFFFFFFF8u) == 0xCC008000u && gp < g_gpLimitP;
+        if (pipe) p = gp;
+        if (p) {
+            rl_pm.psqStQ++;
+            const float scale = s_quant.store[(gqr >> 8) & 0x3F];
+            switch (type) {
+            case 4: p[0] = quantize<u8>(p0, scale); if (!w) p[1] = quantize<u8>(p1, scale); break;
+            case 5: stBe16(p, quantize<u16>(p0, scale)); if (!w) stBe16(p + 2, quantize<u16>(p1, scale)); break;
+            case 6: p[0] = u8(quantize<s8>(p0, scale)); if (!w) p[1] = u8(quantize<s8>(p1, scale)); break;
+            case 7: stBe16(p, u16(quantize<s16>(p0, scale))); if (!w) stBe16(p + 2, u16(quantize<s16>(p1, scale))); break;
+            default: st32be(p, d2s(p0)); if (!w) st32be(p + 4, d2s(p1)); break;
+            }
+            if (pipe) {  // RL-NX (Stage 4): n <= 8 from below 32: inside the 64-byte buffer
+                g_gpCur = gp + n;
+                if (gp + n >= g_gpLimitP) gxGatherBurst();
+            }
+            return;
+        }
+    }
+    const double s0 = c.f[0], s1 = c.ps1[0];
+    c.f[0] = p0;
+    c.ps1[0] = p1;
+    psqStoreQ(c, 0, a, w, gqr);
+    c.f[0] = s0;
+    c.ps1[0] = s1;
 }
 
 }  // namespace rt

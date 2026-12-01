@@ -21,6 +21,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "../perfmon.h"  // RL-NX: PERF LOG DSP timer
 #include "../runtime.h"
 
 namespace rt {
@@ -255,6 +256,135 @@ void resample(Voice& v, s32* out) {
     for (int k = 0; k < 4; k++) v.w[PB_LAST + k] = u16(h[k]);
 }
 
+// RL-NX (audit 2026-11-27): DSP FAST (- menu row, R2_DSP_FAST, default on). The same arithmetic as fetch()/resample()
+// above, bit for bit, with the voice's fields held in locals for the 32 samples of a subframe: fetch() reloaded
+// every PB word through v.w (u16, so any store to it may alias any load) for each ARAM sample, ~1.5 ms a frame of the
+// game thread. R2_DSP_VERIFY=1 runs both on every subframe and logs any difference (a self-check for hardware runs).
+struct FetchState {
+    u32 a, endA, loopA;
+    u16 fmt, ps, yn1, yn2, gain, loopFlag, loopType, loopPs, loopYn1, loopYn2, streamLoops;
+    s32 cf[16];  // the ADPCM coefficient pairs
+};
+
+static inline s16 fetchFast(FetchState& s, const u8* ar) {
+    u32 a = s.a;
+    s32 val = 0;
+    switch (s.fmt) {
+    case 0x00: {
+        if ((a & 15) == 0) {
+            s.ps = ar[(a >> 1) & kAramMask];
+            a += 2;
+        }
+        const u8 byte = ar[(a >> 1) & kAramMask];
+        int nib = (a & 1) ? (byte & 15) : (byte >> 4);
+        if (nib >= 8) nib -= 16;
+        const int scale = 1 << (s.ps & 15), ci = (s.ps >> 4) & 7;
+        const s32 c1 = s.cf[ci * 2], c2 = s.cf[ci * 2 + 1];
+        const s32 yn1 = s16(s.yn1), yn2 = s16(s.yn2);
+        s64 x = (s64(nib * scale) << 11) + s64(c1) * yn1 + s64(c2) * yn2;
+        val = clamp16((x + 1024) >> 11);
+        s.yn2 = s.yn1;
+        s.yn1 = u16(val);
+        break;
+    }
+    case 0x0A: {
+        const u8* p = ar + ((a * 2) & kAramMask);
+        val = clamp16((s64(s16(be16(p))) * s.gain) >> 11);
+        break;
+    }
+    case 0x19:
+        val = clamp16(s64(s8(ar[a & kAramMask])) * s.gain);
+        break;
+    default:
+        val = 0;
+        break;
+    }
+    if (a == s.endA) {
+        a = s.loopA;
+        if (s.fmt == 0) {
+            if (s.loopFlag) {
+                s.ps = s.loopPs;
+                if (s.loopType == 0) {
+                    s.yn1 = s.loopYn1;
+                    s.yn2 = s.loopYn2;
+                }
+            } else {
+                s.ps = 0;
+                s.yn1 = s.yn2 = 0;
+            }
+        }
+        if (s.loopFlag) s.streamLoops++;
+    } else {
+        a++;
+    }
+    s.a = a;
+    return s16(val);
+}
+
+void resampleFast(Voice& v, s32* out) {
+    const u16 sel = v.w[PB_SRC_SELECT];
+    u32 ratio = u32(v.w[PB_RATIO_HI]) << 16 | v.w[PB_RATIO_LO];
+    if (sel == 2) ratio = 0x10000;
+    u32 frac = v.w[PB_FRAC];
+    s16 h0 = s16(v.w[PB_LAST]), h1 = s16(v.w[PB_LAST + 1]), h2 = s16(v.w[PB_LAST + 2]), h3 = s16(v.w[PB_LAST + 3]);
+    FetchState s;
+    s.a = v.cur();
+    s.endA = v.end();
+    s.loopA = v.loop();
+    s.fmt = v.w[PB_FORMAT];
+    s.ps = v.w[PB_PS];
+    s.yn1 = v.w[PB_YN1];
+    s.yn2 = v.w[PB_YN2];
+    s.gain = v.w[PB_GAIN];
+    s.loopFlag = v.w[PB_LOOP_FLAG];
+    s.loopType = v.w[PB_LOOP_TYPE];
+    s.loopPs = v.w[PB_LOOP_PS];
+    s.loopYn1 = v.w[PB_LOOP_YN1];
+    s.loopYn2 = v.w[PB_LOOP_YN2];
+    s.streamLoops = v.w[PB_STREAM_LOOPS];
+    for (int k = 0; k < 16; k++) s.cf[k] = s16(v.w[PB_COEFS + k]);
+    const u8* ar = aram();
+    for (int i = 0; i < kSub; i++) {
+        frac += ratio;
+        while (frac >= 0x10000) {
+            h0 = h1;
+            h1 = h2;
+            h2 = h3;
+            h3 = fetchFast(s, ar);
+            frac -= 0x10000;
+        }
+        if (sel == 0) {
+            const s16* c = s_poly[(frac & 0xFFFF) >> 9];
+            out[i] = clamp16((s64(h0) * c[0] + s64(h1) * c[1] + s64(h2) * c[2] + s64(h3) * c[3]) >> 15);
+        } else if (sel == 1) {
+            out[i] = h1 + s32((s64(h2 - h1) * s64(frac & 0xFFFF)) >> 16);
+        } else {
+            out[i] = h3;
+        }
+    }
+    v.setCur(s.a);
+    v.w[PB_PS] = s.ps;
+    v.w[PB_YN1] = s.yn1;
+    v.w[PB_YN2] = s.yn2;
+    v.w[PB_STREAM_LOOPS] = s.streamLoops;
+    v.w[PB_FRAC] = u16(frac);
+    v.w[PB_LAST] = u16(h0);
+    v.w[PB_LAST + 1] = u16(h1);
+    v.w[PB_LAST + 2] = u16(h2);
+    v.w[PB_LAST + 3] = u16(h3);
+}
+
+#if defined(R2_GAME_GLRE64)
+// Rebel Strike's MusyX (2.0.1) has another voice layout (low-pass filter, loop counter): resampleFast is
+// written for Rogue Leader's and stays off until it is checked against this one (R2_DSP_VERIFY=1).
+bool s_fast = false;
+#else
+bool s_fast = true;      // DSP FAST (default on; R2_DSP_FAST=0 or the - menu row switches it off)
+#endif
+bool s_verify = false;   // R2_DSP_VERIFY=1: run the reference too and compare
+bool s_fastInit = false;
+u32 s_verifyBad = 0;
+
 struct BusMix {
     int vol, delta, dpop;
     s32* dst;
@@ -429,7 +559,22 @@ void processVoice(u32 pbAddr) {
         decodeMix(v.w[PB_MIXER_CTRL]);  // (an update may change it)
         if (v.w[PB_STATE] != 1) continue;
         s32 smp[kSub];
-        resample(v, smp);
+        if (s_fast) {
+            if (s_verify) {  // RL-NX: both, compared
+                Voice ref = v;
+                s32 smpRef[kSub];
+                resample(ref, smpRef);
+                resampleFast(v, smp);
+                if ((std::memcmp(smp, smpRef, sizeof smp) != 0 || std::memcmp(v.w, ref.w, sizeof v.w) != 0) && s_verifyBad++ < 8)
+                    logf("dsp", "DSP FAST: MISMATCH at PB %08X subframe %d (format %04X)", pbAddr, sf, v.w[PB_FORMAT]);
+                v = ref;  // carry on from the reference so one difference cannot grow
+                std::memcpy(smp, smpRef, sizeof smp);
+            } else {
+                resampleFast(v, smp);
+            }
+        } else {
+            resample(v, smp);
+        }
 #if defined(R2_GAME_GLRE64)
         if (v.w[PB_LPF_ON]) {  // y = (a0 x + b0 y[-1]) >> 15, as AX's voice low-pass filter
             const s64 a0 = v.w[PB_LPF_A0], b0 = v.w[PB_LPF_B0];
@@ -499,6 +644,16 @@ void processVoice(u32 pbAddr) {
             s32* d = bus[b].dst + base;
             const int split = b == 6 ? 0 : b == 7 ? 1 : -1;  // aux B L/R
             VoiceStats* vst = voiceLogOn() ? &s_voiceStats[pbAddr] : nullptr;
+            if (s_fast && split < 0) {  // RL-NX: DSP FAST - the same ramp without the split test
+                for (int i = 0; i < kSub; i++) {
+                    d[i] += s32((s64(smp[i]) * mv) >> 15);
+                    mv += md;
+                    if (mv < 0) mv = 0;
+                    if (mv > 0xFFFF) mv = 0xFFFF;
+                }
+                v.w[bus[b].vol] = u16(mv);
+                continue;
+            }
             for (int i = 0; i < kSub; i++) {
                 const s32 x = s32((s64(smp[i]) * mv) >> 15);
                 d[i] += x;
@@ -817,11 +972,19 @@ bool s_expectList = false;
 }  // namespace
 
 bool musyxDspMail(u32 mail, u32& reply) {
+    RlPmScope pmTimer(RLPM_DSP);  // RL-NX: PERF LOG - HLE DSP time on the game thread
     static bool init = false;
     if (!init) {
         init = true;
         initPolyphase();
         s_log = envFlag("R2_DSP_LOG");
+    }
+    if (!s_fastInit) {
+        s_fastInit = true;
+        const char* f = getenv("R2_DSP_FAST");
+        if (f) s_fast = *f != '0';
+        s_verify = envFlag("R2_DSP_VERIFY");
+        logf("dsp", "DSP FAST: %s%s (R2_DSP_FAST / - menu DSP FAST; R2_DSP_VERIFY=1 compares with the reference)", s_fast ? "on" : "off", s_verify ? ", verifying" : "");
     }
     if (s_expectList) {
         s_expectList = false;
@@ -843,6 +1006,19 @@ const s16* musyxDiscreteBlock(const u8* stereo, u32 frames) {
     for (const DiscreteBlock& b : s_blocks)
         if (b.addr && std::memcmp(b.stereo, stereo, sizeof b.stereo) == 0) return &b.ch[0][0];
     return nullptr;
+}
+
+// RL-NX (audit 2026-11-27): the - menu's DSP FAST row (this runs on the game thread, between DSP lists)
+bool musyxFastOn() {
+    if (!s_fastInit) {
+        const char* f = getenv("R2_DSP_FAST");
+        return !(f && *f == '0');
+    }
+    return s_fast;
+}
+void musyxSetFast(bool on) {
+    s_fastInit = true;
+    s_fast = on;
 }
 
 std::string musyxDspStats() {

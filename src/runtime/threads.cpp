@@ -15,9 +15,11 @@
 // switches through rt_setjmp/rt_longjmp, so a save state can copy them and put them back
 // (also in a later session). The program's main thread is the root: it starts the boot
 // fiber and otherwise only takes and restores snapshots, on its own stack.
-#ifdef _WIN32
+#if defined(_WIN32)
 #include <windows.h>
-#else
+#elif !defined(__SWITCH__)
+// RL-NX: Horizon has neither VirtualAlloc nor mprotect; the fiber stacks come from the heap
+// (memory_switch.cpp), so this file needs no system header for them on the Switch.
 #include <sys/mman.h>
 #endif
 
@@ -146,12 +148,14 @@ void setTebStack(void* base, void* limit, void* dealloc) {
 // Continues `to` where it was; returns when someone switches back to the caller (whose place
 // goes to *fromJb).
 void switchStack(JmpBuf* fromJb, HostFiber* to) {
+    if (g_oracleIo) [[unlikely]] oracleAbandon();  // RL-NX (9.55): guest thread switches cannot run inside an oracle probe
     if (rt_setjmp(fromJb) == 0) {
         setTebStack(to->hi, to->lo, to->lo);
         rt_longjmp(&to->jb, 1);
     }
 }
 void switchToRoot(JmpBuf* fromJb) {
+    if (g_oracleIo) [[unlikely]] oracleAbandon();  // RL-NX (9.55): guest thread switches cannot run inside an oracle probe
     if (rt_setjmp(fromJb) == 0) {
         setTebStack(s_root.base, s_root.limit, s_root.dealloc);
         rt_longjmp(&s_root.jb, 1);
@@ -162,7 +166,10 @@ void allocStack(HostFiber* f) {
     if (f->lo) return;
     const int i = int(f - s_fibers);
     u8* lo = fiberStackRegion() + u64(i) * kFiberStackSize;
-#ifdef _WIN32
+#ifdef __SWITCH__
+    // RL-NX: the stack region is ordinary heap memory (memory_switch.cpp): nothing to commit.
+    (void)lo;
+#elif defined(_WIN32)
     if (!VirtualAlloc(lo, kFiberStackSize, MEM_COMMIT, PAGE_READWRITE)) fatal("cannot commit the stack of fiber %d", i);
 #else
     if (mprotect(lo, kFiberStackSize, PROT_READ | PROT_WRITE) != 0) fatal("cannot commit the stack of fiber %d", i);
@@ -319,6 +326,7 @@ void threadsYieldToRoot(void (*fn)()) {
 
 // --- HLE: the OS context primitives -----------------------------------------------------
 void hle_OSSaveContext(Ctx& c) {
+    if (g_oracleIo) [[unlikely]] oracleAbandon();  // RL-NX (9.55): guest thread switches cannot run inside an oracle probe
     const u32 ctx = c.r[3];
     GuestFn orig = lookupOrig(s_addrSaveContext);
     orig(c);  // writes the guest context exactly as the original does; r3 = 0
@@ -348,6 +356,7 @@ void ctxResumed(Ctx& c) {
 }
 
 void hle_OSLoadContext(Ctx& c) {
+    if (g_oracleIo) [[unlikely]] oracleAbandon();  // RL-NX (9.55): guest thread switches cannot run inside an oracle probe
     const u32 ctx = c.r[3];
     const u16 st = u16(rd16(ctx + kState));
     if (st & kStateExc) wr16(ctx + kState, st & ~kStateExc);
@@ -364,6 +373,7 @@ void hle_OSLoadContext(Ctx& c) {
 }
 
 void hle_OSInitContext(Ctx& c) {
+    if (g_oracleIo) [[unlikely]] oracleAbandon();  // RL-NX (9.55): guest thread switches cannot run inside an oracle probe
     const u32 ctx = c.r[3];
     lookupOrig(s_addrInitContextOrig)(c);
     s_recs[ctx] = Rec{nullptr, Kind::Fresh, nullptr, nullptr};
@@ -438,11 +448,30 @@ bool currentContextReady() {
 }
 
 void safepoint(Ctx& c, u32 pc) {
+    // RL-NX (9.55): inside an oracle probe nothing is delivered and no event runs. Events are LIVE device work
+    // (an ARAM->MEM1 page transfer, DSP, VI): run here, with g_ram on the probe's scratch copy, their memory
+    // writes were thrown away with the copy, and the live game then executed VM code pages that never arrived
+    // (illegal instruction 00000000 at 7FC4xxxx/7FCExxxx after ~20 probes). g_irqPending stays set, so the
+    // live run handles all of it at its next safepoint.
+    if (g_oracleIo) [[unlikely]] return oracleSafepoint();
     g_safepoints++;
+#if defined(__SWITCH__)
+    // RL-NX (Stage 3): the stack accessors (ctx.h rd32S...) assume r1 is in cached MEM1; say so once if it is not
+    if (!inArena(c.r[1])) [[unlikely]] {
+        static bool s_said = false;
+        if (!s_said) logf("mem", "r1=%08X at pc %08X is outside cached MEM1: the stack accessors read the wrong bytes",
+                          c.r[1], pc);
+        s_said = true;
+    }
+#endif
     // a save state request: the snapshot is taken here, with only recompiled frames (and the
     // runtime's own exception / page fault frames) below
     if (state::g_pending) [[unlikely]] state::service(c);
     g_irqPending = 0;
+    // RL-NX (9.57): PE events the GP thread posted (it raised g_irqPending to get here), and the bytes queued for
+    // it made visible, so a guest waiting on a loop back-edge lets the GP get on.
+    gxGpPoll();
+    gxGpKick();
     runDueEvents();
     if (!(c.msr & kMsrEE)) return;
     if ((piPending() || decPending()) && !currentContextReady()) [[unlikely]] {

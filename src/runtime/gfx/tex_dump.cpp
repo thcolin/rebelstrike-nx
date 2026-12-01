@@ -241,9 +241,21 @@ bool writePng(const std::string& path, u32 w, u32 h, const u8* rgba) {
     return writePng(std::filesystem::path(path), w, h, px);
 }
 
+// RL-NX: on the Switch the process working directory is the SD card root, so a relative R2_TEX_DUMP used to
+// create sdmc:/<name> - a directory nobody looks in, and it failed silently if anything went wrong. Relative
+// paths now land beside logs/ (sdmc:/switch/RogueLeader-NX/<name>), and the resolved path is logged so the user can
+// find the files without guessing.
 const char* directory() {
-    static const char* dir = getenv("R2_TEX_DUMP");
-    return dir && *dir ? dir : nullptr;
+    static const std::string dir = [] {
+        const char* d = getenv("R2_TEX_DUMP");
+        if (!d || !*d) return std::string();
+        std::string s = d;
+#if defined(__SWITCH__)
+        if (s[0] != '/' && !(s.size() > 1 && s[1] == ':')) s = std::string("sdmc:/switch/RogueLeader-NX/") + s;
+#endif
+        return s;
+    }();
+    return dir.empty() ? nullptr : dir.c_str();
 }
 
 std::string name(u32 fmt, u32 w, u32 h, bool mips, const u8* data, const u8* tlut, u32 tlutEntries) {
@@ -279,6 +291,10 @@ std::string name(u32 fmt, u32 w, u32 h, bool mips, const u8* data, const u8* tlu
 void dump(u32 fmt, u32 w, u32 h, bool mips, const u8* data, u32 tlutFmt, const u8* tlut, u32 tlutEntries) {
     const char* dir = directory();
     if (!dir || !data) return;
+    // RL-NX: GX textures are at most 1024x1024; a wider or taller bind is an uninitialised BP image
+    // register, and hashing/decoding that extent reads far past guest RAM (the boot crashed at 10 s
+    // once the dump was switched on). Skip it instead of trusting the register.
+    if (w == 0 || h == 0 || w > 1024 || h > 1024) return;
     static std::mutex m;
     static std::unordered_set<std::string> done;
     const std::string n = name(fmt, w, h, mips, data, tlut, tlutEntries);
@@ -288,7 +304,25 @@ void dump(u32 fmt, u32 w, u32 h, bool mips, const u8* data, u32 tlutFmt, const u
     if (!decode(fmt, w, h, data, tlutFmt, tlut, tlutEntries, px)) return;
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    writePng(std::filesystem::path(dir) / (n + ".png"), w, h, px);
+    // RL-NX: only the first attempt reports the resolved path, then only real failures - a silent dump is
+    // worse than no dump, because it looks like "the game binds no textures".
+    static int state = 0;  // 0: first call, 1: working, 2: disabled after a failure
+    const std::string file = (std::filesystem::path(dir) / (n + ".png")).string();
+    if (state == 0) {
+        state = 1;
+        logf("tex", "texdump: writing %s to %s", n.c_str(), file.c_str());
+    }
+    if (ec) {
+        logf("tex", "texdump: cannot create %s (%s) - dumping disabled", dir, ec.message().c_str());
+        state = 2;
+        return;
+    }
+    if (!writePng(std::filesystem::path(dir) / (n + ".png"), w, h, px)) {
+        static int fails = 0;
+        if (fails++ < 5) logf("tex", "texdump: cannot write %s", file.c_str());
+        return;
+    }
+    if (state == 2) state = 1;
 }
 
 }  // namespace rt::gfx::texdump

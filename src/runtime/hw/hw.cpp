@@ -16,6 +16,7 @@
 #include <unordered_map>
 
 #include "../mods.h"
+#include "../card_image.h"
 #include "../achievements.h"
 #include "../runtime.h"
 #include "../game.h"
@@ -690,9 +691,14 @@ void cardInit(int slot, const std::string& path) {
         fclose(f);
         logf("card", "slot %c: %s (%u Mbit, %u blocks)", 'A' + slot, path.c_str(), m.id & 0xFC, size / 0x2000 - 5);
     } else if (FILE* f2 = fopen(path.c_str(), "wb")) {
-        fwrite(m.data.data(), 1, size, f2);  // a new, unformatted card
+        // RL-NX: a card Red Two creates is formatted, like a blank card formatted once on a console.
+        // Left erased (0xFF) the game stops on "This Memory Card contains corrupted data and needs to be
+        // formatted" and waits for a choice, so every first run on a new device sat on that dialog.
+        rt::card::format(m.data, uint64_t(time(nullptr) - 946684800) * kTbClock);
+        fwrite(m.data.data(), 1, size, f2);
         fclose(f2);
-        logf("card", "slot %c: new card %s (unformatted)", 'A' + slot, path.c_str());
+        logf("card", "slot %c: new card %s (%u Mbit, %u blocks, formatted)", 'A' + slot, path.c_str(),
+             m.id & 0xFC, size / 0x2000 - 5);
     } else {
         logf("card", "slot %c: cannot create %s; no card", 'A' + slot, path.c_str());
         return;
@@ -1351,8 +1357,14 @@ u16 mi[0x80] = {};
 u16 cpRead(u32 off) { return gxCpRead(off); }
 void cpWrite(u32 off, u16 v) { gxCpWrite(off, v); }
 
-u16 peRead(u32 off) { return pe[(off & 0x1F) / 2]; }
+// RL-NX (9.53): a PE register access is where a polled draw-sync token becomes visible: the bridge worker
+// catches up first (gx_bridge.cpp peBarrier), as gxCpRead's sync hook does for the CP.
+u16 peRead(u32 off) {
+    gxPeBarrier(2);
+    return pe[(off & 0x1F) / 2];
+}
 void peWrite(u32 off, u16 v) {
+    gxPeBarrier(2);  // RL-NX (9.53): enabling an interrupt here can raise one for a token already set
     if (static const bool gxLog = envFlag("R2_GX_LOG"); off == 0x0A && gxLog) logf("gx", "PE_CTRL write %04X", v);
     if (off == 0x0A) {
         u16& c = pe[0x0A / 2];
@@ -1436,6 +1448,9 @@ std::string peState() {  // (freeze captures)
 // never pass, and the game waited forever for FIFO space (the Hoth soft freeze). Each one is
 // raised on its own: a second waits until the game acknowledges the first.
 void peToken(u16 token, bool irq) {
+    // RL-NX (9.53): the bridge worker must have read everything before this token before the game can see it:
+    // now if it raises an interrupt, at the next PE access otherwise.
+    gxPeBarrier(irq && (pe[0x0A / 2] & 0x01) ? 1 : 0);
     if (!irq) {
         if (s_tokenQueue.empty()) pe[0x0E / 2] = token;
         return;
@@ -1475,6 +1490,7 @@ void onPe() {
     raiseFinish();
 }
 void peFinish() {
+    gxPeBarrier((pe[0x0A / 2] & 0x02) ? 1 : 0);  // RL-NX (9.53): as peToken
     if (s_finishQueued < 64) s_finishQueued++;
     static const bool now = envFlag("R2_FINISH_NOW");  // (the old behaviour, for comparison)
     if (now) {
@@ -1563,6 +1579,7 @@ static u16 miRead(u32 off) { return mi[(off & 0xFF) / 2]; }
 static void miWrite(u32 off, u16 v) { mi[(off & 0xFF) / 2] = v; }
 
 u32 ioRead(u32 a, int size) {
+    if (g_oracleIo) return 0;  // RL-NX: oracle test (zero-arg: both engines see the same muted device)
     if (a < 0xCC000000u) {
         // EFB reads: GXPeekZ (bits 22-23 = 1) read back from Aurora (gx_bridge.cpp efbPeekZ)
         const u32 v = ((a >> 22) & 3) == 1 ? rt::gfx::efbPeekZ((a >> 2) & 0x3FF, (a >> 12) & 0x3FF) : 0;
@@ -1592,6 +1609,7 @@ u32 ioRead(u32 a, int size) {
 }
 
 void ioWrite(u32 a, u32 v, int size) {
+    if (g_oracleIo) return;  // RL-NX: oracle test - a probe must not move device state or submit a draw
     if ((a & 0xFFFFFFF8u) == 0xCC008000u) [[likely]] {
         gxFifoWrite(v, size);
         return;

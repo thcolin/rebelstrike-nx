@@ -498,7 +498,7 @@ void hle_HeapAlloc(Ctx& c) {
     if (t->block) logf("wide", "%s: the previous one (game block %08X) was never freed", t->name, t->block);
     const u32 p = kPortArena + t->offset;
     for (u32 o = 0; o < 0x20; o += 4) wr32(p - 0x20 + o, rd32(block - 0x20 + o));  // its header
-    if (flags & 0x100) memset(g_base + p, 0, enlarged);  // HeapAlloc's clear flag
+    if (flags & 0x100) memset(hp(p), 0, enlarged);  // HeapAlloc's clear flag  (RL-NX: hp, not g_base: the arena)
     t->block = block, t->size = enlarged;
     c.r[3] = p;
     logf("wide", "%s: %u bytes at %08X (the game's %u-byte block at %08X stays as on hardware)", t->name, enlarged, p,

@@ -9,11 +9,12 @@
 
 #include "runtime.h"
 #include "game.h"
+#include "perfmon.h"  // RL-NX: rl_pm VM counters
 
 namespace rt {
 
-u8* g_vmRead[kVmLen >> 12];
-u8* g_vmWrite[kVmLen >> 12];
+u8* g_vmRead[kVmLen >> 12] RT_HIDDEN;   // RL-NX (9.53): hidden, read inline by ctx.h's second tier
+u8* g_vmWrite[kVmLen >> 12] RT_HIDDEN;
 
 namespace {
 u32 s_sr[16];
@@ -163,6 +164,7 @@ void vmAramReport() {
 }
 
 void vmFlushAll() {
+    rl_pm.vmFlush++;
     memset(g_vmRead, 0, sizeof g_vmRead);
     memset(g_vmWrite, 0, sizeof g_vmWrite);
 }
@@ -182,6 +184,7 @@ u32 mfsr(Ctx&, u32 n) { return s_sr[n & 15]; }
 
 void tlbie(Ctx&, u32 ea) {
     if (isVm(ea)) {
+        rl_pm.vmTlbie++;
         const u32 i = (ea - kVmStart) >> 12;
         g_vmRead[i] = nullptr;
         g_vmWrite[i] = nullptr;
@@ -210,8 +213,34 @@ static void rwatchNote(u32 a) {
 
 bool vmMapped(u32 a) { return isVm(a) && walk(a).found; }
 
+// RL-NX (audit 2026-11-27): per-frame distinct VM pages missed (one bit per 4 KiB page of the 32 MiB region),
+// and since start. Counters only: nothing here changes what vmMiss does. rlPmVmFrame (perfmon_switch.cpp,
+// once per game frame) folds the frame's count into rl_pm and clears the bits.
+static u32 s_pageSeenFrame[kVmLen / 0x1000 / 32];
+static u32 s_pageSeenEver[kVmLen / 0x1000 / 32];
+static u32 s_pagesThisFrame;
+static inline void vmNotePage(u32 idx) {
+    const u32 w = idx >> 5, m = 1u << (idx & 31);
+    if (!(s_pageSeenFrame[w] & m)) {
+        s_pageSeenFrame[w] |= m;
+        s_pagesThisFrame++;
+    }
+    if (!(s_pageSeenEver[w] & m)) {
+        s_pageSeenEver[w] |= m;
+        rl_pm.vmPagesTotal++;
+    }
+}
+extern "C" void rlPmVmFrame(void) {
+    rl_pm.vmPagesFrame += s_pagesThisFrame;
+    if (s_pagesThisFrame > rl_pm.vmPagesFrameMax) rl_pm.vmPagesFrameMax = s_pagesThisFrame;
+    s_pagesThisFrame = 0;
+    memset(s_pageSeenFrame, 0, sizeof s_pageSeenFrame);
+}
+
 u8* vmMiss(u32 a, bool write) {
     const u32 idx = (a - kVmStart) >> 12;
+    rl_pm.vmFill++;
+    vmNotePage(idx);
     static const bool rwInit = [] {
         if (const char* s = getenv("R2_RWATCH")) {
             char* end;
@@ -244,13 +273,25 @@ u8* vmMiss(u32 a, bool write) {
         } else {
             dsisr = 0x40000000u | (write ? 0x02000000u : 0);  // no translation
         }
+        // RL-NX (9.55): inside an oracle probe the pager must not run - it starts ARAM transfers through HLE
+        // state that lives outside the probe's scratch copy, and the live game then found its VM code pages
+        // zeroed (illegal instruction at 7FC4xxxx right after the VM init). Hand back a dummy page and taint the
+        // probe, which is then reported as skipped.
+        if (g_oracleIo) {
+            static u8 s_dummy[0x1000];
+            g_oracleTaint = true;
+            return s_dummy;
+        }
         // Page fault: the game's DSI handler pages the frame in (or maps it writable).
         Ctx& c = curCtx();
         c.dar = a;
         c.dsisr = dsisr;
         s_faults++;
+        rl_pm.vmFault++;
+        const u64 pgT0 = rlPmTick();
         if (s_log) logf("vm", "DSI %s %08X (dsisr %08X), fault #%llu", write ? "write" : "read", a, dsisr, (unsigned long long)s_faults);
         pageFault(c);
+        rl_pm.vmFaultTicks += rlPmTick() - pgT0;
     }
     fatal("the page fault handler did not map %08X (%s)", a, write ? "write" : "read");
 }
