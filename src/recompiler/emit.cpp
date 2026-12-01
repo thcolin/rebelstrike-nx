@@ -356,6 +356,11 @@ std::map<std::string, unsigned> g_opaqueWhy;  // what made functions opaque on t
 u32 g_summEntry = 0;       // the function being emitted (first pass)
 unsigned long long g_sitesSumm = 0, g_sitesFull = 0, g_spillSaved = 0, g_reloadSaved = 0;  // statistics
 unsigned long long g_retSaved = 0;  // RL-NX (Stage 1): return stores left out by the ABI write-back
+// Callees that do not follow the EABI: hand-written assembly that returns results in volatile registers (Rebel Strike's
+// display-list walkers 0x8003C5C4..0x8003CD14 hand r8/r9/r10 back to their caller). A caller that reads a volatile slot
+// after a direct call, before redefining it, while the callee writes that slot, relies on it: the callee keeps the
+// full store at its returns and its callers reload what it writes (findNonAbi).
+std::set<u32> g_nonAbi;
 // RL-NX (Stage 8): the ABI call model for callee-saved registers (MKDD-NX gen_c.py: r14-r31 are never spilled at a
 // call). A function whose prologue saves a callee-saved slot to its stack frame (stw/stmw r14-r31, stfd f14-f31,
 // psq_st for both halves, all with rA = r1) reads the caller's value only to save it and restores it before it
@@ -1608,6 +1613,54 @@ void analyze(const FnIR& ir, LvOut& o) {
     o.liveEntry = lin[size_t(ir.entry)] & ir.touched;
     o.needEntry = nin[size_t(ir.entry)];
 }
+// The callees some caller relies on outside the EABI (g_nonAbi). Liveness here is the guest registers' own, from the
+// statements' text (no spill or reload): a slot live after a direct call that the callee writes and the ABI calls
+// garbage was meant to come from the callee. Conditional definitions count as no definition, so a doubtful case
+// errs towards the full store (slower, never wrong).
+void findNonAbi() {
+    const SlotSet volatileSlots = ~abiMask();
+    SlotSet gprFpr;
+    for (int i = 0; i < 96; i++) gprFpr.set(size_t(i));
+    for (const auto& [e, ir] : g_ir) {
+        if (ir.bad) continue;
+        const size_t n = ir.st.size();
+        std::vector<SlotSet> lin(n);
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (size_t k = n; k-- > 0;) {
+                const LStmt& st = ir.st[k];
+                SlotSet L;
+                for (int t : st.succ) L |= lin[size_t(t)];
+                L = (L & ~st.defMust) | st.use;
+                if (L != lin[k]) lin[k] = L, changed = true;
+            }
+        }
+        for (size_t k = 0; k < n; k++) {
+            const LStmt& st = ir.st[k];
+            std::vector<u32> callees = st.rsCallees;
+            if (st.site) callees.push_back(st.site);
+            for (u32 callee : callees) {
+                auto it = g_summ.find(callee);
+                auto own = g_ir.find(callee);
+                if (it == g_summ.end() || it->second.opaque || own == g_ir.end()) continue;
+                SlotSet after;
+                for (int t : st.succ) after |= lin[size_t(t)];
+                // the callee's own writes, not its callees' (an EABI callee below may clobber what the caller then
+                // never reads on that path), and only GPRs and FPRs: a CR field updated one bit at a time reads itself
+                const SlotSet relied = after & own->second.written & volatileSlots & gprFpr;
+                if (relied.none() || !g_nonAbi.insert(callee).second) continue;
+                std::string regs;
+                for (size_t b = 0; b < relied.size(); b++)
+                    if (relied.test(b)) regs += " " + idxSlot(int(b)).local();
+                fprintf(stderr, "r2recomp: non-ABI callee %08X: %08X reads%s after calling it\n", callee, e, regs.c_str());
+            }
+        }
+    }
+    for (u32 a : g_nonAbi)
+        if (auto it = g_ir.find(a); it != g_ir.end()) it->second.retSet = it->second.written;
+    fprintf(stderr, "r2recomp: ABI write-back: %zu callees keep the full store (their callers rely on volatile slots)\n",
+            g_nonAbi.size());
+}
 // least fixpoint of the summary read sets over the call graph (after the opaque/write closure)
 void solveReads() {
     std::map<u32, std::vector<u32>> callers;
@@ -1747,7 +1800,7 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
                 ir = FnIR{};
                 parseBody(body, f.entry, needEntryGoto, ir, nullptr);
                 ir.touched = toSet(touched), ir.written = toSet(written);
-                const bool abiRet1 = g_abiOn && !cfg_.saveCtx.count(f.entry) && body.find("rfi(c") == std::string::npos &&
+                const bool abiRet1 = g_abiOn && !cfg_.saveCtx.count(f.entry) && !g_nonAbi.count(f.entry) && body.find("rfi(c") == std::string::npos &&
                                      body.find("RT_SAVECTX") == std::string::npos;
                 ir.retSet = abiRet1 ? ir.written & abiMask() : ir.written;
             }
@@ -1760,7 +1813,7 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
         if (g_live) {
             parseBody(body, f.entry, needEntryGoto, lir, &lines);
             lir.touched = toSet(touched), lir.written = toSet(written);
-            const bool abiRet1 = g_abiOn && !cfg_.saveCtx.count(f.entry) && body.find("rfi(c") == std::string::npos &&
+            const bool abiRet1 = g_abiOn && !cfg_.saveCtx.count(f.entry) && !g_nonAbi.count(f.entry) && body.find("rfi(c") == std::string::npos &&
                                  body.find("RT_SAVECTX") == std::string::npos;
             lir.retSet = abiRet1 ? lir.written & abiMask() : lir.written;
             analyze(lir, lv);
@@ -1785,7 +1838,7 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
         if (anyFloat) g_floatFns++;
         for (u32 n = 0; n < 32; n++) g_floatRegs += (touched.count(Slot{'f', n}) && isFloatFpr(n)) ? 1 : 0;
         // RL-NX (Stage 1): a function that leaves through rfi or a saved context keeps the full store at its returns
-        const bool abiRet = g_abiOn && !cfg_.saveCtx.count(f.entry) && body.find("rfi(c") == std::string::npos &&
+        const bool abiRet = g_abiOn && !cfg_.saveCtx.count(f.entry) && !g_nonAbi.count(f.entry) && body.find("rfi(c") == std::string::npos &&
                             body.find("RT_SAVECTX") == std::string::npos;
         for (const Slot& s : written) {
             const std::string st =
@@ -2042,9 +2095,11 @@ bool Emitter::write(const std::string& outDir, int files) {
                 }
             }
         }
+        if (g_abiOn && g_live) findNonAbi();
         // RL-NX (Stage 1): a caller reloads only the ABI-live part of what a summarised callee writes
         if (g_abiOn)
-            for (auto& [a, sm] : g_summ) sm.write &= abiMask();
+            for (auto& [a, sm] : g_summ)
+                if (!g_nonAbi.count(a)) sm.write &= abiMask();
         // RL-NX (Stage 11): the read sets again, from liveness (the mentioned-slot closure above is replaced)
         if (g_live) solveReads();
         size_t opq = 0;
