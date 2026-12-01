@@ -49,3 +49,6 @@ hle     HudElementDraw
 # Widescreen: the HUD panels' additive flashes stay with the HUD; other additive 2D quads (the
 # engine glows) stay screen-position sprites (hle_game_glre64.cpp, gfx/gx_bridge.cpp: hud2D)
 hle     HudPanels
+
+# Language: R2_LANGUAGE picks the text and voices the USA disc carries (hle_game_glre64.cpp)
+hle     LanguageInit

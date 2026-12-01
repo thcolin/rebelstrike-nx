@@ -16,6 +16,34 @@
 
 namespace rt {
 
+// R2_LANGUAGE=fr (de, es, it, en): the language of the text and the voices. The USA disc carries
+// every European text pack (staticGame/<language>) and the French voices, but its loader marker
+// (Rogue3/disk.us, not disk.eu) makes LanguageInit choose English without reading the console's
+// setting, so the language is set again after it. The voices follow only where the disc has them
+// (SetLanguage keeps English voices for German, Spanish and Italian).
+void hle_LanguageInit(Ctx& c) {
+    f_7F20F4CC_orig(c);
+    static const int lang = [] {
+        const char* e = getenv("R2_LANGUAGE");
+        if (!e || !*e) return -1;
+        static const struct { const char* code; int lang; } kCodes[] = {
+            {"en", 0}, {"de", 2}, {"es", 3}, {"fr", 4}, {"it", 5}};
+        for (const auto& k : kCodes)
+            if (!strcmp(e, k.code)) return k.lang;
+        logf("lang", "R2_LANGUAGE=%s: unknown (en, fr, de, es, it)", e);
+        return -1;
+    }();
+    if (lang < 0) return;
+    const u32 lr = c.lr;
+    for (u32 slot = 0; slot < 3; slot++) {
+        c.r[3] = u32(lang);
+        c.r[4] = slot;
+        f_7F20FAA4(c);
+    }
+    c.lr = lr;
+    logf("lang", "language %d (R2_LANGUAGE=%s)", lang, getenv("R2_LANGUAGE"));
+}
+
 // Hold B to skip a cutscene. Rebel Strike lets Start skip only some cutscenes (the launch
 // scenes before Destrillion and Dubrillion play to the end), so holding B for a second in a
 // letterboxed cinematic (the VI scans out fewer than 400 lines there, 448 in play) or a movie
