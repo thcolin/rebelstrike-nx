@@ -4503,6 +4503,7 @@ void onCommand(const u8* p, u32 len) {
             } else if (a >= 0x1020 && a <= 0x1026) {
                 s_xfProj[a - 0x1020] = w;
                 s_projKnown = true;
+                touched = true;
                 if (a == 0x1026) s_projTypeWrites++;  // RL-NX: is the projection type ever written directly?
             }
         }
