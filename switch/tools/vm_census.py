@@ -25,7 +25,7 @@ import re
 import subprocess
 import sys
 
-DKA64 = "C:/devkitPro/devkitA64/bin/"
+DKA64 = os.environ.get("DKA64", "C:/devkitPro/devkitA64/bin/")  # (the Docker build: /opt/devkitpro/devkitA64/bin/)
 
 
 def nm_addr(elf, sym):

@@ -154,7 +154,7 @@ struct CensusSlot {
     uintptr_t ra;
     u32 rd, wr, ord, owr;
 };
-constexpr u32 kCensusSlots = 1u << 15;
+constexpr u32 kCensusSlots = 1u << 18;  // (Rebel Strike filled 1 << 15 in its menus: most of a mission's hits were lost)
 CensusSlot* s_census = nullptr;
 u32 s_censusUsed = 0, s_censusLost = 0;
 [[gnu::noinline]] void censusHit(uintptr_t ra, bool write, bool vm = true) {  // RL-NX (Stage 11): vm
