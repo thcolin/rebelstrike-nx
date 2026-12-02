@@ -24,6 +24,7 @@ namespace rt {
 void eventsShutdown();                        // events.cpp: the timer thread
 namespace input { void inputShutdown(); }     // input.cpp: the joystick thread
 namespace audio { void shutdown(); }          // audio_switch.cpp: the audio-out thread and audout
+void discShutdown();                          // host_switch.cpp: the disc read-ahead worker
 }  // namespace rt
 
 // RL-NX: flushed step marker, so a freeze in the teardown names its step in the log
@@ -34,6 +35,7 @@ extern "C" __attribute__((noreturn)) void rlnxRelaunchTeardown(void) {
     STEP("input"); rt::input::inputShutdown();   // before SDL goes: it calls SDL_UpdateJoysticks
     STEP("events"); rt::eventsShutdown();
     STEP("audio"); rt::audio::shutdown();
+    STEP("disc"); rt::discShutdown();
     STEP("aurora"); aurora_shutdown();
     STEP("aurora ended");
     if (relaunch && rlProfThreadsStarted() == 0) {

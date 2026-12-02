@@ -136,13 +136,18 @@ void window_lines(uint64_t nowNs, const RlPmCounters& c, const RlPmDkTotals& d) 
     auto msF = [&](int timer) { return ticks_ms(c.timerTicks[timer] - s.timerTicks[timer]) / f; };
     pc_log_line("[pm] t=%.1f lvl=%llu mode=%s fps=%.1f frames=%llu game=%.2f/%.2f present=%.2f/%.2f h16=%llu "
                 "h33=%llu h50=%llu hx=%llu hitches=%llu idle=%.2f dsp=%.2f dsp_calls=%.1f disc=%.2f disc_kib=%.0f "
+                "disc_n=%.1f dc_hit=%.1f dc_miss=%.2f dc_wait=%.2f dc_dir=%.2f dc_ahead=%.2f "
                 "audio=%.2f lcdma=%.2f lcdma_kib=%.1f gxsync=%.2f gxsync_calls=%.1f pm_us=%.1f",
                 t, (unsigned long long)c.level, mode_name(), double(g_frames) / secs, (unsigned long long)g_frames,
                 double(g_gameSum) / 1e6 / f, double(g_gameMax) / 1e6, double(g_presentSum) / 1e6 / f,
                 double(g_presentMax) / 1e6, (unsigned long long)g_hist[0], (unsigned long long)g_hist[1],
                 (unsigned long long)g_hist[2], (unsigned long long)g_hist[3], (unsigned long long)g_hitches,
                 msF(RLPM_IDLE), msF(RLPM_DSP), perF(c.timerCalls[RLPM_DSP], s.timerCalls[RLPM_DSP]), msF(RLPM_DISC),
-                double(c.discBytes - s.discBytes) / 1024.0, msF(RLPM_AUDIO), msF(RLPM_LC_DMA),
+                double(c.discBytes - s.discBytes) / 1024.0,
+                // RL-NX: disc reads per frame, and how the read-ahead cache (host_switch.cpp) served them
+                perF(c.timerCalls[RLPM_DISC], s.timerCalls[RLPM_DISC]), perF(c.discHit, s.discHit),
+                perF(c.discMiss, s.discMiss), perF(c.discWait, s.discWait), perF(c.discDirect, s.discDirect),
+                perF(c.discAhead, s.discAhead), msF(RLPM_AUDIO), msF(RLPM_LC_DMA),
                 double(c.lcDmaBytes - s.lcDmaBytes) / 1024.0 / f,
                 msF(RLPM_GXSYNC), perF(c.timerCalls[RLPM_GXSYNC], s.timerCalls[RLPM_GXSYNC]),  // RL-NX (9.53)
                 double(armTicksToNs(g_costTicks)) / 1e3 / f);

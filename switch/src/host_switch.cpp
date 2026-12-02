@@ -8,10 +8,13 @@
 // what replaces it.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <mutex>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -27,10 +30,14 @@
 extern "C" void rlProfDumpNow(const char* why);
 // RL-NX: the menu's PERF page keeps the profiler's switch in settings.ini; applied once here.
 extern "C" void rlProfSetEnabled(int on);
+// RL-NX: perf_switch.cpp - a perf.cfg switch, and the core and priority of a background thread (the disc read-ahead).
+extern "C" int melee_nx_opt(const char* key, int fallback);
+extern "C" void melee_nx_perf_background_thread(const char* name);
 #include "hotkeys.h"       // rt::hotkeys::tick
 #include "hw/musyx_dsp.h"  // rt::audio::*
 #include "log_switch.h"    // melee_nx_log_write_critical (fatal)
 #include "mods.h"          // rt::mods::userDir
+#include "perfmon.h"       // rl_pm, RlPmScope (discRead)
 #include "runtime.h"
 #include "savestate.h"     // rt::state::g_pending, service, scriptTick
 #include "settings.h"      // rt::settings::Settings
@@ -87,9 +94,162 @@ bool envFlag(const char* name) {
 // --- the disc ------------------------------------------------------------------------------
 // The player's own image, opened with Red Two's reader (src/common/disc_image.cpp: ISO, GCM, and
 // the compressed RVZ/WIA forms).
+//
+// RL-NX: every DVD read lands here on the game thread (hw.cpp onDi), and on the SD card each read is one
+// fsFileRead IPC: in flight, 2.9 ms of fsFileRead per frame on hardware. A read that continues an earlier
+// one (a recent read ended where this one starts: a stream) goes through a cache of 64 KiB blocks (4 MiB),
+// and a worker thread loads the next blocks before the game asks for them. Any other read goes straight
+// to the image, as before. The game gets the same bytes at the same emulated time (hw.cpp keeps
+// fast_disc's latency): only the host's wait leaves the game thread. perf.cfg `disc_cache 0` turns it off.
 namespace {
 std::unique_ptr<disc::Image> s_image;
+
+constexpr u32 kBlock = 64 * 1024;
+constexpr int kSlots = 64;   // 4 MiB
+constexpr int kAhead = 2;    // blocks loaded ahead of a stream's last read
+constexpr int kStreams = 8;  // recent read ends remembered (streams read in turns: music, speech, textures)
+enum : u8 { kEmpty, kLoading, kReady };
+struct Slot {
+    u64 block = ~0ull;
+    u64 used = 0;
+    u8 state = kEmpty;
+    u8* data = nullptr;
+};
+Slot s_slots[kSlots];
+std::mutex s_cacheMx;               // the slots, the request queue, the stream ends
+std::condition_variable s_cacheCv;  // a request for the worker; a block finished loading
+std::mutex s_ioMx;                  // disc::Image::read: the RVZ reader keeps state, so one reader at a time
+u64 s_want[kAhead * kStreams];      // blocks for the worker, which takes the last one first
+int s_wantN = 0;
+u64 s_ends[kStreams];
+int s_endNext = 0;
+u64 s_clock = 0;
+bool s_cacheOn = false, s_workerUp = false, s_workerStop = false;
+Thread s_worker;
+
+bool imageRead(u64 off, void* dst, u32 len) {
+    std::lock_guard<std::mutex> io(s_ioMx);
+    return s_image->read(off, dst, len);
 }
+
+// Under s_cacheMx.
+int findSlot(u64 block) {
+    for (int i = 0; i < kSlots; i++)
+        if (s_slots[i].state != kEmpty && s_slots[i].block == block) return i;
+    return -1;
+}
+int victim() {  // an empty slot, else the least recently used loaded one (never one being loaded)
+    int best = -1;
+    for (int i = 0; i < kSlots; i++) {
+        if (s_slots[i].state == kEmpty) return i;
+        if (s_slots[i].state == kReady && (best < 0 || s_slots[i].used < s_slots[best].used)) best = i;
+    }
+    return best;
+}
+void claim(int i, u64 block) {  // under s_cacheMx: the slot is now `block`, loading
+    s_slots[i].block = block;
+    s_slots[i].used = ++s_clock;
+    s_slots[i].state = kLoading;
+}
+
+// Fills a slot claimed for `block`, without s_cacheMx: nobody else reads or evicts a loading slot.
+void loadSlot(int i, u64 block) {
+    const u64 start = block * kBlock;
+    const u32 bytes = u32(std::min<u64>(kBlock, s_image->size() - start));  // (the last block is short)
+    const bool ok = imageRead(start, s_slots[i].data, bytes);
+    std::lock_guard<std::mutex> lk(s_cacheMx);
+    s_slots[i].state = ok ? kReady : kEmpty;
+    s_cacheCv.notify_all();
+}
+
+void workerMain(void*) {
+    melee_nx_perf_background_thread("disc read-ahead");  // perf_switch.cpp: the lowest core, never the game thread's
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B);        // it mostly waits on the SD card, and the game may be waiting on it
+    for (;;) {
+        u64 block = 0;
+        int slot = -1;
+        {
+            std::unique_lock<std::mutex> lk(s_cacheMx);
+            while (!s_workerStop && !s_wantN) s_cacheCv.wait_for(lk, std::chrono::milliseconds(100));  // (exit: 100 ms slices)
+            if (s_workerStop) return;
+            block = s_want[--s_wantN];
+            if (findSlot(block) >= 0 || (slot = victim()) < 0) continue;
+            claim(slot, block);
+        }
+        loadSlot(slot, block);
+        rl_pm.discAhead++;  // (this thread is its only writer)
+    }
+}
+
+// Under s_cacheMx: queues the blocks after `last` that are neither loaded nor queued.
+void wantAfter(u64 last) {
+    const u64 blocks = (s_image->size() + kBlock - 1) / kBlock;
+    for (int k = kAhead; k >= 1; k--) {  // the nearest block is queued last: the worker takes it first
+        const u64 b = last + u64(k);
+        if (b >= blocks || findSlot(b) >= 0) continue;
+        bool queued = false;
+        for (int j = 0; j < s_wantN; j++) queued |= s_want[j] == b;
+        if (queued) continue;
+        if (s_wantN == kAhead * kStreams) {  // full: the oldest request goes
+            std::memmove(s_want, s_want + 1, sizeof s_want - sizeof s_want[0]);
+            s_wantN--;
+        }
+        s_want[s_wantN++] = b;
+    }
+    s_cacheCv.notify_all();
+}
+
+// Under s_cacheMx: whether a recent read ended at `off`; remembers where this one ends.
+bool continuesStream(u64 off, u64 end) {
+    for (u64& e : s_ends)
+        if (e == off) {
+            e = end;
+            return true;
+        }
+    s_ends[s_endNext++ % kStreams] = end;
+    return false;
+}
+
+// A read through the cache. False when a block could not be read: the caller then reads the image
+// directly, which answers exactly as before the cache did (the fatal for a bad read included).
+bool cachedRead(u64 off, u8* dst, u32 len) {
+    std::unique_lock<std::mutex> lk(s_cacheMx);
+    u64 block = off / kBlock;
+    for (;;) {
+        int i = findSlot(block);
+        if (i >= 0 && s_slots[i].state == kLoading) {  // the worker is on it
+            rl_pm.discWait++;
+            // (a wait over a second says so: the one hang seen with the cache, 2026-12-02, left no trace)
+            const auto loaded = [&] { return s_slots[i].block != block || s_slots[i].state != kLoading; };
+            for (int sec = 1; !loaded(); sec++)
+                if (s_cacheCv.wait_for(lk, std::chrono::seconds(1)) == std::cv_status::timeout && !loaded())
+                    logf("disc", "game thread waiting %d s for block %llu (slot %d, %d queued, worker up %d)", sec,
+                         (unsigned long long)block, i, s_wantN, int(s_workerUp));
+            i = findSlot(block);
+        }
+        if (i < 0) {  // not loaded: load it here, on the game thread
+            rl_pm.discMiss++;
+            if ((i = victim()) < 0) return false;
+            claim(i, block);
+            lk.unlock();
+            loadSlot(i, block);
+            lk.lock();
+            if (s_slots[i].block != block || s_slots[i].state != kReady) return false;
+        } else {
+            rl_pm.discHit++;
+        }
+        const u32 within = u32(off - block * kBlock);
+        const u32 take = std::min(len, kBlock - within);
+        std::memcpy(dst, s_slots[i].data + within, take);  // (under the lock: the slot cannot be evicted meanwhile)
+        s_slots[i].used = ++s_clock;
+        off += take, dst += take, len -= take;
+        if (!len) break;
+        block++;
+    }
+    wantAfter(block);
+    return true;
+}
+}  // namespace
 
 bool discOpen(const std::string& path) {
     std::string err;
@@ -99,10 +259,49 @@ bool discOpen(const std::string& path) {
         return false;
     }
     logf("disc", "%s image %s (%llu MiB)", s_image->kind(), path.c_str(), (unsigned long long)(s_image->size() >> 20));
+    // RL-NX: the read-ahead cache (discOpen runs once, before the game)
+    if (!s_workerUp && melee_nx_opt("disc_cache", 1)) {
+        static u8* const pool = static_cast<u8*>(std::malloc(size_t(kSlots) * kBlock));
+        for (int i = 0; pool && i < kSlots; i++) s_slots[i].data = pool + size_t(i) * kBlock;
+        for (u64& e : s_ends) e = ~0ull;
+        s_workerUp = pool && R_SUCCEEDED(threadCreate(&s_worker, workerMain, nullptr, nullptr, 0x8000, 0x2C, -2)) &&
+                     R_SUCCEEDED(threadStart(&s_worker));
+        s_cacheOn = s_workerUp;
+        logf("disc", "read-ahead cache: %s", s_cacheOn ? "4 MiB in 64 KiB blocks" : "could not start, direct reads");
+    }
     return s_image->size() > 0x440;
 }
 
-bool discRead(u64 off, void* dst, u32 len) { return s_image && s_image->read(off, dst, len); }
+// RL-NX: timed and counted for the PERF LOG like main.cpp's discRead, which this replaces on the Switch
+// (main.cpp is not built here: disc= in [pm] read 0.00 until this).
+bool discRead(u64 off, void* dst, u32 len) {
+    RlPmScope pmTimer(RLPM_DISC);
+    rl_pm.discBytes += len;
+    if (!s_image) return false;
+    if (s_cacheOn && len && len < 2 * kBlock && off + len <= s_image->size()) {  // (a large read is one IPC anyway)
+        bool stream;
+        {
+            std::lock_guard<std::mutex> lk(s_cacheMx);
+            stream = continuesStream(off, off + len);
+        }
+        if (stream && cachedRead(off, static_cast<u8*>(dst), len)) return true;
+    }
+    rl_pm.discDirect++;
+    return imageRead(off, dst, len);
+}
+
+// RL-NX: the relaunch teardown (relaunch_switch.cpp) ends the read-ahead worker.
+void discShutdown() {
+    if (!s_workerUp) return;
+    {
+        std::lock_guard<std::mutex> lk(s_cacheMx);
+        s_workerStop = true;
+        s_cacheCv.notify_all();
+    }
+    threadWaitForExit(&s_worker);
+    threadClose(&s_worker);
+    s_workerUp = s_cacheOn = false;
+}
 
 // --- the frame hook (main.cpp's viFrameHook) -----------------------------------------------
 // Called by the VI when it finishes a frame. On the PC this polls input and hands the frame to

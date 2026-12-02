@@ -26,7 +26,7 @@ extern "C" {
 enum RlPmTimer {
     RLPM_IDLE = 0,   /* events.cpp idleWait: the guest has nothing to run until the next event */
     RLPM_DSP,        /* musyx_dsp.cpp: one HLE DSP mail (MusyX command list / mixing) */
-    RLPM_DISC,       /* main.cpp discRead: reading the disc image (DVD DMA, file loads) */
+    RLPM_DISC,       /* discRead (main.cpp; host_switch.cpp on the Switch): reading the disc image (DVD DMA, file loads) */
     RLPM_AUDIO,      /* audio_switch.cpp: handing a buffer to audout, on the game thread */
     RLPM_LC_DMA,     /* cpu.cpp lockedCacheDma: locked cache <-> RAM block moves */
     RLPM_GXSYNC,     /* RL-NX (9.53) gx_bridge.cpp: the game thread waiting for the bridge worker to catch up */
@@ -72,6 +72,12 @@ typedef struct RlPmCounters {
     uint64_t otherRd, otherWr;     /* any other address the fast arena test sent to the slow path */
     uint64_t psqLdQ, psqStQ;       /* quantized paired-single loads / stores (cpu.cpp psqLoadQ / psqStoreQ) */
     uint64_t discBytes;            /* bytes read from the disc image */
+    /* RL-NX: the Switch disc cache (host_switch.cpp discRead), in game-thread disc reads unless noted */
+    uint64_t discHit;              /* served from cache blocks the read-ahead worker had already loaded */
+    uint64_t discMiss;             /* a sequential read whose block was not loaded: read on the game thread */
+    uint64_t discWait;             /* a sequential read that waited for a block the worker was loading */
+    uint64_t discDirect;           /* not sequential (or large, or past the end): read straight from the image */
+    uint64_t discAhead;            /* blocks the read-ahead worker loaded (written by that worker only) */
     uint64_t lcDmaBytes;           /* bytes moved by locked cache DMA */
     uint64_t draws;                /* GX draws the bridge sent to Aurora */
     uint64_t copyTex, copyTexPx;   /* EFB copies to a texture, and their pixels */
