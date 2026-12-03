@@ -35,8 +35,15 @@ structures that keep coming up. The agents in `.claude/agents/` point here.
 - RL-NX's ABI-only write-back (`src/recompiler/emit.cpp`, `abiLive`) assumes every function follows the
   EABI. Rebel Strike has hand-written routines that hand volatile registers back (the display-list walkers
   0x8003C5C4-0x8003CD14: `findNonAbi` now catches those). Any strange crash or wrong data on the Switch is
-  first tried with a generation under `R2RECOMP_ABI=0`: the menu movie's colours are right that way and
-  wrong with the write-back on (December 2026), the cause not found yet.
+  first tried with a generation under `R2RECOMP_ABI=0`. The menu movie's green and magenta came from a
+  volatile register that passes through a caller untouched: `f_7F6051DC` sets `r11`, its caller
+  `f_8000C40C` never reads it, the next callee does. `findNonAbi` now counts the later calls' reads (second
+  pass on the solved read sets) and follows a slot through a callee that never writes it.
+- Finding the function the write-back breaks: give every function in an address range the full store
+  (temporary, in `findNonAbi`: insert the `g_ir` entries of `lo-hi` into `g_nonAbi`), build, look at the
+  screen, halve the range. About 10 minutes a build; 13 builds went from the whole game to four
+  functions. Then diff the generated code with and without the full store on those: the caller that
+  reloads a slot only with the full store is the one that relies on it.
 
 ## Sam's PC
 

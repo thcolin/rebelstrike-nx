@@ -9,6 +9,7 @@
 #include <cstring>  // RL-NX (9.55): strlen
 #include <bitset>   // RL-NX (9.57): call-site summaries
 #include <fstream>
+#include <functional>
 #include <map>
 
 #include "../common/rescode_hash.h"
@@ -1616,14 +1617,51 @@ void analyze(const FnIR& ir, LvOut& o) {
 // The callees some caller relies on outside the EABI (g_nonAbi). Liveness here is the guest registers' own, from the
 // statements' text (no spill or reload): a slot live after a direct call that the callee writes and the ABI calls
 // garbage was meant to come from the callee. Conditional definitions count as no definition, so a doubtful case
-// errs towards the full store (slower, never wrong).
-void findNonAbi() {
+// errs towards the full store (slower, never wrong). withCallReads (second pass, once the read sets are solved): what
+// the later calls read counts as read too, since a slot the caller never touches still reaches them.
+void findNonAbi(bool withCallReads) {
     const SlotSet volatileSlots = ~abiMask();
     SlotSet gprFpr;
     for (int i = 0; i < 96; i++) gprFpr.set(size_t(i));
+    // A caller relies on `want` after calling `callee`. The callee's own writes of those slots must reach the Ctx (full
+    // store); the slots it never writes pass through it untouched, so they come from its own callees: follow them there
+    // (A calls B, B calls C, C sets r9, B leaves r9 alone and returns, A reads r9). `sent` keeps each callee's slots
+    // already followed, so a cycle or a shared callee is walked once per slot.
+    std::map<u32, SlotSet> sent;
+    std::function<void(u32, SlotSet, u32)> rely = [&](u32 callee, SlotSet want, u32 caller) {
+        want &= ~sent[callee];
+        if (want.none()) return;
+        sent[callee] |= want;
+        auto it = g_summ.find(callee);
+        auto own = g_ir.find(callee);
+        if (it == g_summ.end() || it->second.opaque || own == g_ir.end()) return;
+        const SlotSet relied = want & own->second.written;
+        if (relied.any() && g_nonAbi.insert(callee).second) {
+            std::string regs;
+            for (size_t b = 0; b < relied.size(); b++)
+                if (relied.test(b)) regs += " " + idxSlot(int(b)).local();
+            fprintf(stderr, "r2recomp: non-ABI callee %08X: %08X reads%s after calling it\n", callee, caller, regs.c_str());
+        }
+        const SlotSet through = want & ~own->second.written;
+        if (through.none()) return;
+        for (const LStmt& cs : own->second.st) {
+            if (cs.site) rely(cs.site, through, caller);
+            for (u32 t : cs.rsCallees) rely(t, through, caller);
+        }
+    };
     for (const auto& [e, ir] : g_ir) {
         if (ir.bad) continue;
         const size_t n = ir.st.size();
+        // what the calls read count as reads: a volatile slot one callee sets and a later callee takes as input passes
+        // through this caller untouched (f_8000C40C: f_7F6051DC sets r11, f_8000C2D8 reads it)
+        std::vector<SlotSet> callReads(n);
+        if (withCallReads)
+            for (size_t k = 0; k < n; k++) {
+                const LStmt& st = ir.st[k];
+                if (st.site) callReads[k] |= calleeRead(st.site);
+                for (u32 t : st.rsCallees) callReads[k] |= calleeRead(t);
+                if (st.spill == 'f') callReads[k] |= st.rsite;
+            }
         std::vector<SlotSet> lin(n);
         for (bool changed = true; changed;) {
             changed = false;
@@ -1631,7 +1669,7 @@ void findNonAbi() {
                 const LStmt& st = ir.st[k];
                 SlotSet L;
                 for (int t : st.succ) L |= lin[size_t(t)];
-                L = (L & ~st.defMust) | st.use;
+                L = (L & ~st.defMust) | st.use | callReads[k];
                 if (L != lin[k]) lin[k] = L, changed = true;
             }
         }
@@ -1639,21 +1677,10 @@ void findNonAbi() {
             const LStmt& st = ir.st[k];
             std::vector<u32> callees = st.rsCallees;
             if (st.site) callees.push_back(st.site);
-            for (u32 callee : callees) {
-                auto it = g_summ.find(callee);
-                auto own = g_ir.find(callee);
-                if (it == g_summ.end() || it->second.opaque || own == g_ir.end()) continue;
-                SlotSet after;
-                for (int t : st.succ) after |= lin[size_t(t)];
-                // the callee's own writes, not its callees' (an EABI callee below may clobber what the caller then
-                // never reads on that path), and only GPRs and FPRs: a CR field updated one bit at a time reads itself
-                const SlotSet relied = after & own->second.written & volatileSlots & gprFpr;
-                if (relied.none() || !g_nonAbi.insert(callee).second) continue;
-                std::string regs;
-                for (size_t b = 0; b < relied.size(); b++)
-                    if (relied.test(b)) regs += " " + idxSlot(int(b)).local();
-                fprintf(stderr, "r2recomp: non-ABI callee %08X: %08X reads%s after calling it\n", callee, e, regs.c_str());
-            }
+            SlotSet after;
+            for (int t : st.succ) after |= lin[size_t(t)];
+            // only GPRs and FPRs: a CR field updated one bit at a time reads itself
+            for (u32 callee : callees) rely(callee, after & volatileSlots & gprFpr, e);
         }
     }
     for (u32 a : g_nonAbi)
@@ -2095,13 +2122,28 @@ bool Emitter::write(const std::string& outDir, int files) {
                 }
             }
         }
-        if (g_abiOn && g_live) findNonAbi();
+        if (g_abiOn && g_live) findNonAbi(false);
+        std::map<u32, SlotSet> fullWrite;  // before the ABI mask, for the callees the second findNonAbi adds
+        for (auto& [a, sm] : g_summ) fullWrite[a] = sm.write;
         // RL-NX (Stage 1): a caller reloads only the ABI-live part of what a summarised callee writes
         if (g_abiOn)
             for (auto& [a, sm] : g_summ)
                 if (!g_nonAbi.count(a)) sm.write &= abiMask();
         // RL-NX (Stage 11): the read sets again, from liveness (the mentioned-slot closure above is replaced)
         if (g_live) solveReads();
+        // Second pass with the solved read sets: a volatile slot a callee sets and a later callee reads passes through
+        // the caller. The first pass could not count those reads (the mentioned-slot closure marks thousands of callees
+        // that only save a register); the callees it adds get their full write set back, and the reads are solved again.
+        // Repeated until no callee is added: new full stores make callers reload more, which can change the reads.
+        for (bool grew = g_abiOn && g_live; grew;) {
+            const std::set<u32> before = g_nonAbi;
+            findNonAbi(true);
+            for (u32 a : g_nonAbi)
+                if (!before.count(a))
+                    if (auto it = g_summ.find(a); it != g_summ.end()) it->second.write = fullWrite[a];
+            grew = g_nonAbi.size() != before.size();
+            if (grew) solveReads();
+        }
         size_t opq = 0;
         for (auto& [a, sm] : g_summ) opq += sm.opaque;
         if (g_abi2) fprintf(stderr, "r2recomp: ABI2: %llu callee-saved slots saved by their functions\n", g_presSlots);  // RL-NX (Stage 8)
