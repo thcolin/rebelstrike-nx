@@ -105,6 +105,13 @@ set(RL_NX_GAME_OPT "-O3" CACHE STRING "optimisation level for the recompiled gam
 # fold away the overflow checks the game makes (the port skill's rule for recompiled code is
 # "-O2 -fwrapv -fno-strict-aliasing"). It was missing from the 9.36 -O3 build.
 set(RL_NX_GAME_WRAP "-fwrapv" CACHE STRING "signed-overflow semantics for the recompiled game and the runtime")
+# Red Three: -fno-math-errno. Clang assumes the C library's fma, fmaf and sqrt may set errno on this target, so
+# every fmaF / fma_ of ctx.h (the guest's fmadds, ps_madd and the rest: ~8,300 sites) was a call to newlib's fmaf
+# or fma, whose whole body is fmadd + ret, and each call made the caller spill its live float registers around
+# it (PSMTXConcat 0x8003EBA8 made 30 such calls). With the flag Clang emits fmadd in place: the same instruction,
+# so the same bits. Nothing in the game or the runtime reads errno after a math function.
+# RL_NX_GAME_MATH="" restores the calls for an A/B.
+set(RL_NX_GAME_MATH "-fno-math-errno" CACHE STRING "math-function errno semantics for the recompiled game and the runtime")
 # RL-NX (9.38): the toolchain compiles everything -fPIC (SwitchFoxhollow.cmake), which is wrong for this code:
 # an NRO is a static ELF with no dlopen, so position independence only buys a GOT load for every global the
 # guest code touches - and it touches g_ram on every single load and store (disassembly: adrp + ldr GOT +
@@ -135,10 +142,11 @@ set(RL_NX_GAME_INLINE "" CACHE STRING "inlining for the recompiled game and the 
 separate_arguments(RL_NX_GAME_INLINE_ARG UNIX_COMMAND "${RL_NX_GAME_INLINE}")
 separate_arguments(RL_NX_GAME_OPT_ARG UNIX_COMMAND "${RL_NX_GAME_OPT}")
 separate_arguments(RL_NX_GAME_WRAP_ARG UNIX_COMMAND "${RL_NX_GAME_WRAP}")
+separate_arguments(RL_NX_GAME_MATH_ARG UNIX_COMMAND "${RL_NX_GAME_MATH}")
 separate_arguments(RL_NX_GAME_PIC_ARG UNIX_COMMAND "${RL_NX_GAME_PIC}")
 add_library(game STATIC ${RL_GEN_SOURCES})
 target_include_directories(game PRIVATE "${RL_ROOT}/src/runtime" "${RL_ROOT}/build-switch/gen")
-target_compile_options(game PRIVATE ${RL_NX_GAME_OPT_ARG} ${RL_NX_GAME_INLINE_ARG} ${RL_NX_GAME_WRAP_ARG} ${RL_NX_GAME_PIC_ARG} -fno-strict-aliasing -fno-stack-protector -w)
+target_compile_options(game PRIVATE ${RL_NX_GAME_OPT_ARG} ${RL_NX_GAME_INLINE_ARG} ${RL_NX_GAME_WRAP_ARG} ${RL_NX_GAME_MATH_ARG} ${RL_NX_GAME_PIC_ARG} -fno-strict-aliasing -fno-stack-protector -w)
 
 # RL-NX: guest instruction metering (docs/PERF_PLAN.md phase 0). Off in shipped builds, where the
 # generated code then carries neither the counter nor its branch; RL_NX_ICOUNT=1 switch/build.sh 8 builds
@@ -190,7 +198,7 @@ target_include_directories(runtime PUBLIC
 # so every Aurora struct a runtime TU sees would disagree with the Aurora we compiled. (The desktop
 # build gets it from Aurora's own targets.)
 target_compile_definitions(runtime PRIVATE TARGET_PC)
-target_compile_options(runtime PRIVATE ${RL_NX_GAME_OPT_ARG} ${RL_NX_GAME_INLINE_ARG} ${RL_NX_GAME_WRAP_ARG} ${RL_NX_GAME_PIC_ARG} -fno-strict-aliasing -fno-stack-protector -w)
+target_compile_options(runtime PRIVATE ${RL_NX_GAME_OPT_ARG} ${RL_NX_GAME_INLINE_ARG} ${RL_NX_GAME_WRAP_ARG} ${RL_NX_GAME_MATH_ARG} ${RL_NX_GAME_PIC_ARG} -fno-strict-aliasing -fno-stack-protector -w)
 # RL-NX (Stage 10): + rl_turbojpeg
 target_link_libraries(runtime PUBLIC ZLIB::ZLIB rl_zstd rl_turbojpeg PNG::PNG nlohmann_json::nlohmann_json
   aurora::core aurora::gx aurora::vi aurora::pad xxHash::xxhash)
