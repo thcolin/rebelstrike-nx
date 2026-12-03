@@ -3912,6 +3912,11 @@ u32 efbPeekZ(u32 x, u32 y) {
         return e && *e && *e != '0';
     }();
     if (off) return 0;
+    // RL-NX (CP read): the game thread is here (hw.cpp ioRead) while the worker's onCommand flushes s_peekPending
+    // and counts s_frames; the drain makes both this thread's, as for every other entry into the bridge. It also
+    // puts the capture after the commands already queued, where the peek is in the stream. The peeks after the
+    // first of a burst find the worker idle and do not wait.
+    bridgeDrain(RLPM_DRAIN_STATE);
     if (s_peekFrame != s_frames) {
         flushPeeks();
         s_peekFrame = s_frames;

@@ -234,6 +234,23 @@ bool s_cpLag = false;
 #else
 bool s_cpLag = true;
 #endif
+// RL-NX (CP read): whether a CP register read in raw mode without CP LAG still drains the worker (R2_CP_READ_DRAIN).
+// Every answer of gxCpRead comes from the game thread's own registers (s_cpRp, s_cpWp, s_bpHit, s_cpCr), which the
+// worker never writes: the drain changes when the game gets the answer, never the answer. Rebel Strike reads the CP
+// in three places only (static scan of build-switch/gen through __cpReg, r13-0x6244): GXGetFifoPtrs 0x7F635CAC from
+// its frame queue 0x80008E70, which keeps the write pointer and drops the read pointer; GXSaveCPUFifo 0x7F635BA0 and
+// GXSaveGPFifo 0x7F635C7C from its FIFO switch 0x7F3B7528, after 0x80009E08 has waited for the frame queue's draw
+// done; and the status in the CP interrupt handler 0x7F6356C4. None of them reuses memory on the read pointer: the
+// game frees what earlier draws read on draw done and tokens, which the worker posts after it has run everything
+// before them. The read pointer is no completion signal on hardware either (the CP fetches ahead of the GP), and
+// Dolphin's dual core answers these reads without waiting unless "Sync GPU thread" is on (VideoCommon/Fifo.cpp
+// SyncGPUForRegisterAccess). The fly-all run lost 4-8 ms a frame in flight to these drains ([pm-drain] cpread, 2 a
+// frame). Other games keep the drain: Rogue Leader runs with CP LAG on, and was not checked.
+#if defined(R2_GAME_GLRE64)
+bool s_cpReadDrain = false;
+#else
+bool s_cpReadDrain = true;
+#endif
 u64 (*s_gpWritePos)() = nullptr;  // bridge: ring position after everything queued so far
 u64 (*s_gpReadPos)() = nullptr;   // bridge: ring position the worker has consumed
 struct LagEntry {
@@ -681,7 +698,10 @@ void gxInit() {
         logf("gfx", "GP raw split: %s from R2_GP_RAW (menu.cfg / boot.cfg)", s_gpRaw ? "on" : "off, the game thread walks");
     }
     if (const char* v = getenv("R2_CP_LAG")) s_cpLag = *v != '0';  // RL-NX (Stage 11)
-    logf("gfx", "CP lag: %s (R2_CP_LAG / - menu CP LAG; only with GP RAW on)", s_cpLag ? "on, CP reads report the worker's progress" : "off, CP reads drain the worker");
+    if (const char* v = getenv("R2_CP_READ_DRAIN")) s_cpReadDrain = *v != '0';  // RL-NX (CP read)
+    logf("gfx", "CP lag: %s (R2_CP_LAG / - menu CP LAG; only with GP RAW on)",
+         s_cpLag ? "on, CP reads report the worker's progress"
+                 : s_cpReadDrain ? "off, CP reads drain the worker" : "off, CP reads answer at once (R2_CP_READ_DRAIN=1 drains)");
     if (const char* v = getenv("R2_FIFO_LOG")) s_cmdLog = atoi(v);
     gxGatherRefresh();  // RL-NX (9.53): R2_DRAW_CALLER needs every pipe write, so it keeps the slow path
 }
@@ -849,12 +869,15 @@ u16 gxCpRead(u32 off) {
     if (s_gpAsync) {
         gxGpKick();
         // RL-NX (Stage 6): raw mode - the read pointer below is past lists only the worker has read; let it run them
-        // before the game can conclude it may rewrite them (~6 CP reads a second in level, 13:54 [pm-mem] cp_rd)
+        // before the game can conclude it may rewrite them (~6 CP reads a second in level, 13:54 [pm-mem] cp_rd).
+        // RL-NX (CP read): not for Rebel Strike, whose reads never gate a rewrite (s_cpReadDrain)
         if (cpLagActive()) {
             gxGpPoll();  // RL-NX (Stage 11): CP LAG - no wait, the pointers below are the worker's progress
-        } else if (s_gpRaw && s_gpDrainBridge) {
+        } else if (s_gpRaw && s_gpDrainBridge && s_cpReadDrain) {
             s_gpDrainBridge();
             gxGpPoll();
+        } else {
+            gxGpPoll();  // RL-NX (CP read): no wait (s_cpReadDrain); only the events the worker has posted
         }
     } else if (s_syncHook) s_syncHook();
     const u32 rpSeen = cpLagActive() ? cpLagRp() : s_cpRp;  // RL-NX (Stage 11): the read pointer the game sees
