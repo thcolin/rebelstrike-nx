@@ -39,6 +39,11 @@ structures that keep coming up. The agents in `.claude/agents/` point here.
   volatile register that passes through a caller untouched: `f_7F6051DC` sets `r11`, its caller
   `f_8000C40C` never reads it, the next callee does. `findNonAbi` now counts the later calls' reads (second
   pass on the solved read sets) and follows a slot through a callee that never writes it.
+- Disc reads run on a worker (`switch/src/host_switch.cpp`): the DI interrupt comes when the command's latency
+  ends or, if later, when the worker has the bytes (`dc_async` / `dc_late` in `[pm]`). A read not finished after a
+  second logs `disc: waiting <n> s: DVD read ...` every second (taken but not finished: stuck in the SD read; not
+  taken: the worker is not running); freeze captures list it under the disc commands. perf.cfg `disc_async 0`
+  reads on the game thread again.
 - Finding the function the write-back breaks: give every function in an address range the full store
   (temporary, in `findNonAbi`: insert the `g_ir` entries of `lo-hi` into `g_nonAbi`), build, look at the
   screen, halve the range. About 10 minutes a build; 13 builds went from the whole game to four

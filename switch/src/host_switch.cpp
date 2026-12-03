@@ -22,6 +22,7 @@
 #include <switch.h>
 
 #include "../common/disc_image.h"
+#include "disc_async.h"  // rt::DiscRequests
 #include "achievements.h"  // rt::ra::*
 #include "gfx/gx_bridge.h"  // rt::gfx::vblank
 #include "gyro.h"          // rt::gyro::setFlight
@@ -95,12 +96,16 @@ bool envFlag(const char* name) {
 // The player's own image, opened with Red Two's reader (src/common/disc_image.cpp: ISO, GCM, and
 // the compressed RVZ/WIA forms).
 //
-// RL-NX: every DVD read lands here on the game thread (hw.cpp onDi), and on the SD card each read is one
-// fsFileRead IPC: in flight, 2.9 ms of fsFileRead per frame on hardware. A read that continues an earlier
-// one (a recent read ended where this one starts: a stream) goes through a cache of 64 KiB blocks (4 MiB),
-// and a worker thread loads the next blocks before the game asks for them. Any other read goes straight
-// to the image, as before. The game gets the same bytes at the same emulated time (hw.cpp keeps
-// fast_disc's latency): only the host's wait leaves the game thread. perf.cfg `disc_cache 0` turns it off.
+// RL-NX: on the SD card each read is one fsFileRead IPC: in flight, 2.9 ms of fsFileRead per frame on hardware
+// when the game thread did them all (1.7 ms a frame, 22 ms frames while loading, profile prof2, 2026-12-03).
+// A read that continues an earlier one (a recent read ended where this one starts: a stream) goes through a
+// cache of 64 KiB blocks (4 MiB), and a worker thread loads the next blocks before the game asks for them.
+// Any other read goes straight to the image. perf.cfg `disc_cache 0` turns the cache off.
+//
+// The DVD reads themselves (hw.cpp diStart) go to the same worker, which reads them into its own buffer
+// while the guest runs (disc_async.h). onDi copies the bytes into guest memory when the command's emulated
+// latency ends, or, if the worker has not finished, when it does: the interrupt comes at the later of the
+// two. perf.cfg `disc_async 0` reads them on the game thread at onDi, as before.
 namespace {
 std::unique_ptr<disc::Image> s_image;
 
@@ -125,6 +130,10 @@ u64 s_ends[kStreams];
 int s_endNext = 0;
 u64 s_clock = 0;
 bool s_cacheOn = false, s_workerUp = false, s_workerStop = false;
+bool s_asyncOn = false;  // DVD reads go to the worker (discReadBegin)
+DiscRequests s_di;       // under s_cacheMx
+u64 s_diPostTick = 0;    // when the latest DVD read was posted (system ticks, for the wait log)
+u64 s_diWaitLogged = 0;  // the whole seconds of its wait already logged
 Thread s_worker;
 
 bool imageRead(u64 off, void* dst, u32 len) {
@@ -162,19 +171,34 @@ void loadSlot(int i, u64 block) {
     s_cacheCv.notify_all();
 }
 
+bool readAny(u64 off, u8* dst, u32 len);
+
 void workerMain(void*) {
     melee_nx_perf_background_thread("disc read-ahead");  // perf_switch.cpp: the lowest core, never the game thread's
     svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B);        // it mostly waits on the SD card, and the game may be waiting on it
     for (;;) {
-        u64 block = 0;
+        u64 block = 0, off = 0;
+        u32 len = 0, seq = 0;
         int slot = -1;
         {
             std::unique_lock<std::mutex> lk(s_cacheMx);
-            while (!s_workerStop && !s_wantN) s_cacheCv.wait_for(lk, std::chrono::milliseconds(100));  // (exit: 100 ms slices)
+            while (!s_workerStop && !s_wantN && !s_di.pending())
+                s_cacheCv.wait_for(lk, std::chrono::milliseconds(100));  // (exit: 100 ms slices)
             if (s_workerStop) return;
-            block = s_want[--s_wantN];
-            if (findSlot(block) >= 0 || (slot = victim()) < 0) continue;
-            claim(slot, block);
+            if (s_di.pending()) {  // a DVD read first: the guest's interrupt may be waiting for it, a block ahead is not
+                seq = s_di.take(off, len);
+            } else {
+                block = s_want[--s_wantN];
+                if (findSlot(block) >= 0 || (slot = victim()) < 0) continue;
+                claim(slot, block);
+            }
+        }
+        if (seq) {
+            const bool ok = readAny(off, s_di.bufferFor(len), len);  // (the buffer is this thread's until finish)
+            // Under s_cacheMx: a newer read's post comes before its own EV_DI, so this never moves that one earlier.
+            std::lock_guard<std::mutex> lk(s_cacheMx);
+            if (s_di.finish(seq, ok)) schedule(EV_DI, tbNow());  // onDi found it missing: run it again now
+            continue;
         }
         loadSlot(slot, block);
         rl_pm.discAhead++;  // (this thread is its only writer)
@@ -223,7 +247,7 @@ bool cachedRead(u64 off, u8* dst, u32 len) {
             const auto loaded = [&] { return s_slots[i].block != block || s_slots[i].state != kLoading; };
             for (int sec = 1; !loaded(); sec++)
                 if (s_cacheCv.wait_for(lk, std::chrono::seconds(1)) == std::cv_status::timeout && !loaded())
-                    logf("disc", "game thread waiting %d s for block %llu (slot %d, %d queued, worker up %d)", sec,
+                    logf("disc", "waiting %d s for block %llu (slot %d, %d queued, worker up %d)", sec,
                          (unsigned long long)block, i, s_wantN, int(s_workerUp));
             i = findSlot(block);
         }
@@ -249,6 +273,31 @@ bool cachedRead(u64 off, u8* dst, u32 len) {
     wantAfter(block);
     return true;
 }
+
+// Through the cache when the read continues a stream, else straight from the image. Any thread.
+bool readAny(u64 off, u8* dst, u32 len) {
+    if (s_cacheOn && len && len < 2 * kBlock && off + len <= s_image->size()) {  // (a large read is one IPC anyway)
+        bool stream;
+        {
+            std::lock_guard<std::mutex> lk(s_cacheMx);
+            stream = continuesStream(off, off + len);
+        }
+        if (stream && cachedRead(off, dst, len)) return true;
+    }
+    rl_pm.discDirect++;
+    return imageRead(off, dst, len);
+}
+
+// Under s_cacheMx: the worker's DVD read in one line, for the wait log and the freeze capture.
+std::string asyncLine() {
+    char b[240];
+    snprintf(b, sizeof b,
+             "DVD read %u (%09llX len %X) posted %.1f ms ago; worker took %u, finished %u; guest waiting %d; "
+             "%d blocks queued ahead; worker up %d",
+             s_di.req, (unsigned long long)s_di.reqOff, s_di.reqLen, double(svcGetSystemTick() - s_diPostTick) / 19200.0,
+             s_di.taken, s_di.done, int(s_di.req && s_di.late == s_di.req), s_wantN, int(s_workerUp));
+    return b;
+}
 }  // namespace
 
 bool discOpen(const std::string& path) {
@@ -260,14 +309,19 @@ bool discOpen(const std::string& path) {
     }
     logf("disc", "%s image %s (%llu MiB)", s_image->kind(), path.c_str(), (unsigned long long)(s_image->size() >> 20));
     // RL-NX: the read-ahead cache (discOpen runs once, before the game)
-    if (!s_workerUp && melee_nx_opt("disc_cache", 1)) {
-        static u8* const pool = static_cast<u8*>(std::malloc(size_t(kSlots) * kBlock));
+    const bool wantCache = melee_nx_opt("disc_cache", 1), wantAsync = melee_nx_opt("disc_async", 1);
+    if (!s_workerUp && (wantCache || wantAsync)) {
+        static u8* const pool = wantCache ? static_cast<u8*>(std::malloc(size_t(kSlots) * kBlock)) : nullptr;
         for (int i = 0; pool && i < kSlots; i++) s_slots[i].data = pool + size_t(i) * kBlock;
         for (u64& e : s_ends) e = ~0ull;
-        s_workerUp = pool && R_SUCCEEDED(threadCreate(&s_worker, workerMain, nullptr, nullptr, 0x8000, 0x2C, -2)) &&
+        s_workerUp = (pool || !wantCache) &&
+                     R_SUCCEEDED(threadCreate(&s_worker, workerMain, nullptr, nullptr, 0x8000, 0x2C, -2)) &&
                      R_SUCCEEDED(threadStart(&s_worker));
-        s_cacheOn = s_workerUp;
-        logf("disc", "read-ahead cache: %s", s_cacheOn ? "4 MiB in 64 KiB blocks" : "could not start, direct reads");
+        s_cacheOn = s_workerUp && wantCache;
+        s_asyncOn = s_workerUp && wantAsync;
+        logf("disc", "read-ahead cache: %s; DVD reads: %s",
+             s_cacheOn ? "4 MiB in 64 KiB blocks" : wantCache ? "could not start, direct reads" : "off",
+             s_asyncOn ? "on the worker" : "on the game thread");
     }
     return s_image->size() > 0x440;
 }
@@ -278,16 +332,50 @@ bool discRead(u64 off, void* dst, u32 len) {
     RlPmScope pmTimer(RLPM_DISC);
     rl_pm.discBytes += len;
     if (!s_image) return false;
-    if (s_cacheOn && len && len < 2 * kBlock && off + len <= s_image->size()) {  // (a large read is one IPC anyway)
-        bool stream;
-        {
-            std::lock_guard<std::mutex> lk(s_cacheMx);
-            stream = continuesStream(off, off + len);
-        }
-        if (stream && cachedRead(off, static_cast<u8*>(dst), len)) return true;
+    return readAny(off, static_cast<u8*>(dst), len);
+}
+
+// RL-NX: the DVD reads on the worker (disc_async.h), from hw.cpp diStart and onDi on the game thread.
+bool discReadBegin(u64 off, u32 len, u32 seq) {
+    if (!s_asyncOn) return false;
+    rl_pm.discBytes += len;
+    rl_pm.discAsync++;
+    std::lock_guard<std::mutex> lk(s_cacheMx);
+    s_di.post(off, len, seq);
+    s_diPostTick = svcGetSystemTick();
+    s_diWaitLogged = 0;
+    s_cacheCv.notify_all();
+    return true;
+}
+
+bool discReadTake(u32 seq, bool& ok, const u8*& data) {
+    std::lock_guard<std::mutex> lk(s_cacheMx);
+    if (s_di.result(seq, ok, data)) return true;
+    rl_pm.discLate++;
+    return false;
+}
+
+std::string discAsyncState() {
+    if (!s_asyncOn) return {};
+    std::lock_guard<std::mutex> lk(s_cacheMx);
+    return "  " + asyncLine() + (s_di.outstanding() ? "\n" : " (finished)\n");
+}
+
+// Once a frame (viFrameHook): a DVD read the worker has not finished after a second says so, once a second.
+// (The first try of the read-ahead cache froze a start around 10.8 s and left no trace, 2026-12-02.)
+void discAsyncWatch() {
+    if (!s_asyncOn) return;
+    std::string line;
+    u64 sec = 0;
+    {
+        std::lock_guard<std::mutex> lk(s_cacheMx);
+        if (!s_di.outstanding()) return;
+        sec = (svcGetSystemTick() - s_diPostTick) / 19200000;
+        if (sec <= s_diWaitLogged) return;
+        s_diWaitLogged = sec;
+        line = asyncLine();
     }
-    rl_pm.discDirect++;
-    return imageRead(off, dst, len);
+    logf("disc", "waiting %llu s: %s", (unsigned long long)sec, line.c_str());
 }
 
 // RL-NX: the relaunch teardown (relaunch_switch.cpp) ends the read-ahead worker.
@@ -322,6 +410,7 @@ void viFrameHook() {
     (void)s_profApplied;
     gfx::vblank();  // the per-frame tick: input poll, window events (gx_bridge.cpp)
     hleFrame();     // Red Three: the game hooks' per-frame work (main.cpp viFrameHook)
+    discAsyncWatch();  // RL-NX: a DVD read the worker has not finished after a second
     ++s_frames;
     meterFrame(s_frames);  // RL-NX: R2_STATE_HASH=<frame>[,...] - the differential harness's probe
     if (s_frames % 120 == 0) {

@@ -161,6 +161,13 @@ void deliverException(Ctx& c, u32 exc, u32 pc);
 // --- devices --------------------------------------------------------------------------
 bool discOpen(const std::string& path);
 bool discRead(u64 off, void* dst, u32 len);
+// DVD reads off the game thread (host_switch.cpp; main.cpp has none). discReadBegin starts read `seq` into a host
+// buffer, false when the host reads only at once (onDi then calls discRead). discReadTake gives that buffer once the
+// read is done (ok false: it failed), else false, and the host schedules EV_DI again when it is.
+bool discReadBegin(u64 off, u32 len, u32 seq);
+bool discReadTake(u32 seq, bool& ok, const u8*& data);
+std::string discAsyncState();     // the host's DVD read in flight, for diHistory ("" without one)
+bool diWaitingForHost();          // hw.cpp: a DI command's latency ended and its bytes are still being read
 // main.cpp: whether an image is the disc Red Two needs (Rogue Leader, USA, GSWE64 revision 0):
 // "" if so, else why not in a sentence; *what: what it is ("Star Wars Rogue Squadron II (GSWE64),
 // RVZ image, 1.4 GiB") when it could be read

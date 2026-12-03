@@ -295,17 +295,50 @@ struct DiRecord {
 DiRecord s_diHist[64];
 u32 s_diHistNext = 0;
 
+// RL-NX: a read handed to the host (discReadBegin, the Switch's disc worker). The host reads into its own buffer
+// while the guest runs; onDi copies the bytes into guest memory, then raises the interrupt, at the end of the
+// command's latency or, if the host is not done, when it is (it schedules EV_DI again). Not saved: hwLoadState
+// hands the command in flight to the host again. R2_DETERMINISTIC reads at onDi, as the desktop does.
+u32 s_diSeq = 0;         // the last read handed to the host
+bool s_diAsync = false;  // the command in flight is read by the host
+bool s_diLate = false;   // its latency ended before its bytes were read
+u64 s_diDueTb = 0;       // the end of its latency
+
+u64 diReadOffset() { return (s_diOp.cmd0 & 0xC0) == 0x40 ? 0 : u64(s_diOp.off) << 2; }
+
+void diHandOff() {
+    s_diAsync = (s_diOp.cmd0 >> 24) == 0xA8 && !deterministicClock() && discReadBegin(diReadOffset(), s_diOp.len, ++s_diSeq);
+    s_diLate = false;
+}
+
 void onDi() {
     if (!s_diOp.active) return;
+    // (the host's wake for a read the guest replaced may come before the new command's latency ends)
+    if (tbNow() < s_diDueTb) {
+        schedule(EV_DI, s_diDueTb);
+        return;
+    }
     const u32 cmd = s_diOp.cmd0 >> 24;
     if (cmd == 0xA8) {
         u8* dst = physPtr(s_diOp.mar, s_diOp.len);
         if (!dst) fatal("DVD read to bad address %08X len %X", s_diOp.mar, s_diOp.len);
-        const u64 off = (s_diOp.cmd0 & 0xC0) == 0x40 ? 0 : u64(s_diOp.off) << 2;
-        if (!discRead(off, dst, s_diOp.len)) fatal("DVD read past the disc: %llX + %X", (unsigned long long)off, s_diOp.len);
+        const u64 off = diReadOffset();
+        bool ok;
+        if (s_diAsync) {
+            const u8* src = nullptr;
+            if (!discReadTake(s_diSeq, ok, src)) {
+                s_diLate = true;  // the host runs EV_DI again once the bytes are in its buffer
+                return;
+            }
+            if (ok) memcpy(dst, src, s_diOp.len);
+        } else {
+            ok = discRead(off, dst, s_diOp.len);
+        }
+        if (!ok) fatal("DVD read past the disc: %llX + %X", (unsigned long long)off, s_diOp.len);
         watchHost(s_diOp.mar, s_diOp.len, "DVD read");
         di[DIMAR] = s_diOp.mar + s_diOp.len;
     }
+    s_diLate = false;
     if (s_diHistNext) s_diHist[(s_diHistNext - 1) % 64].doneTb = tbNow();
     s_diOp.active = false;
     di[DILEN] = 0;
@@ -365,8 +398,14 @@ void diStart() {
     case 0xE3: break;  // stop motor
     default: logf("dvd", "unknown command %08X %08X %08X", cmd0, di[DICMD1], di[DICMD2]); break;
     }
-    schedule(EV_DI, tbNow() + latencyTb);
+    diHandOff();  // (before the schedule: the host's wake for a replaced read must not land after it)
+    s_diDueTb = tbNow() + latencyTb;
+    schedule(EV_DI, s_diDueTb);
 }
+
+}  // namespace (reopened below)
+bool diWaitingForHost() { return s_diLate; }
+namespace {
 
 u32 diRead(u32 off) { return di[(off & 0x3F) / 4]; }
 void diWrite(u32 off, u32 v) {
@@ -726,7 +765,7 @@ std::string diHistory() {
                  (d.cmd0 >> 24) == 0xA8 ? discFileAt(o).c_str() : "");
         r += b;
     }
-    return r;
+    return r + discAsyncState();  // RL-NX: the read the Switch's disc worker has in hand
 }
 
 
@@ -1705,6 +1744,15 @@ void hwLoadState(state::Reader& r) {
     r.pod(di);
     r.pod(s_diPendingErr);
     r.pod(s_diOp);
+    // RL-NX: the host's read is not in the state: hand the command in flight to it again. A state saved while
+    // onDi waited for the host has no EV_DI (events load first): run it now, it waits again if it has to.
+    s_diDueTb = 0;
+    if (s_diOp.active) {
+        diHandOff();
+        if (!scheduled(EV_DI)) schedule(EV_DI, tbNow());
+    } else {
+        s_diAsync = s_diLate = false;
+    }
     r.pod(si);
     r.pod(exi);
     r.pod(s_sram);

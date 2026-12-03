@@ -72,9 +72,12 @@ typedef struct RlPmCounters {
     uint64_t otherRd, otherWr;     /* any other address the fast arena test sent to the slow path */
     uint64_t psqLdQ, psqStQ;       /* quantized paired-single loads / stores (cpu.cpp psqLoadQ / psqStoreQ) */
     uint64_t discBytes;            /* bytes read from the disc image */
-    /* RL-NX: the Switch disc cache (host_switch.cpp discRead), in game-thread disc reads unless noted */
+    /* RL-NX: the Switch disc cache (host_switch.cpp readAny), in disc reads: on the game thread, or on the worker for
+       the DVD reads it does (discAsync) */
+    uint64_t discAsync;            /* DVD reads handed to the worker (hw.cpp diStart, game thread) */
+    uint64_t discLate;             /* DI interrupts held back because the worker had not finished the read (game thread) */
     uint64_t discHit;              /* served from cache blocks the read-ahead worker had already loaded */
-    uint64_t discMiss;             /* a sequential read whose block was not loaded: read on the game thread */
+    uint64_t discMiss;             /* a sequential read whose block was not loaded: read by the thread asking */
     uint64_t discWait;             /* a sequential read that waited for a block the worker was loading */
     uint64_t discDirect;           /* not sequential (or large, or past the end): read straight from the image */
     uint64_t discAhead;            /* blocks the read-ahead worker loaded (written by that worker only) */

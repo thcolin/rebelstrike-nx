@@ -493,6 +493,10 @@ bool discRead(u64 off, void* dst, u32 len) {
     rl_pm.discBytes += len;
     return s_image && s_image->read(off, dst, len);
 }
+// The desktop reads at onDi, on the game thread (the Switch's worker: switch/src/host_switch.cpp).
+bool discReadBegin(u64, u32, u32) { return false; }
+bool discReadTake(u32, bool&, const u8*&) { return false; }
+std::string discAsyncState() { return {}; }
 
 std::string discProblem(const std::string& path, std::string* what) {
     if (path.empty()) return "No disc image chosen.";

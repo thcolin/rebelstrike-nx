@@ -286,6 +286,9 @@ u64 g_warpTb = 0;  // total idle skip (R2_GX_LOG / the session log)
 static bool idleSkip(u64 now) {
     static const bool off = getenv("R2_NO_IDLE_SKIP") && atoi(getenv("R2_NO_IDLE_SKIP"));
     if (off) return false;
+    // RL-NX: a disc read the host is still doing (hw.cpp onDi): the wait is real, as it was when the game thread
+    // read at onDi. Skipping it would move the guest's clock ahead of the disc.
+    if (diWaitingForHost()) return false;
     // Skipping a cinematic other than a movie (hle_game_glre64.cpp): nothing is shown, so every
     // wait jumps to the next event. A cutscene runs to its end by the clock - its streamed speech and music - so
     // the faster retraces alone left the game thread idle half the time: 35 s for one of Sam's.
