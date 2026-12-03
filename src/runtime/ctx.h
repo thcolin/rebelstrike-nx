@@ -349,8 +349,13 @@ inline u8* arenaPtrM(u8* M, u32 a) { return M + a; }  // RL-NX (Stage 11): M is 
 inline u8* arenaPtrM(u8* M, u32 a) { return M + u32(a ^ kGuestRamBase); }
 #endif
 #endif
-inline u32 rd8(u8* M, u32 a) { return inArena(a) ? *arenaPtrM(M, a) : rdSlow(a, 1); }
-inline u32 rd16(u8* M, u32 a) {
+// Red Three: always_inline on these and on the V and L forms below. Clang -O3 declined to inline a plain `inline`
+// accessor into the large guest functions (in the gen of 2026-12-03: 13,831 calls to rd32V and 11,154 to wr32V left
+// out of line, 30 of them in f_7F395998 alone), and an accessor left out of line is an ordinary call - worse than the
+// rdSlow/wrSlow it was meant to avoid, which at least keep x9-x15 (preserve_most). The P and VP forms stay plain
+// `inline`: inlined, each one brings a gxGatherBurst call that makes Clang spill around it.
+[[clang::always_inline]] inline u32 rd8(u8* M, u32 a) { return inArena(a) ? *arenaPtrM(M, a) : rdSlow(a, 1); }
+[[clang::always_inline]] inline u32 rd16(u8* M, u32 a) {
     if (inArena(a)) {
         u16 v;
         memcpy(&v, arenaPtrM(M, a), 2);
@@ -358,8 +363,8 @@ inline u32 rd16(u8* M, u32 a) {
     }
     return rdSlow(a, 2);
 }
-inline u32 rd32(u8* M, u32 a) { return inArena(a) ? ld32be(arenaPtrM(M, a)) : rdSlow(a, 4); }
-inline u64 rd64(u8* M, u32 a) {
+[[clang::always_inline]] inline u32 rd32(u8* M, u32 a) { return inArena(a) ? ld32be(arenaPtrM(M, a)) : rdSlow(a, 4); }
+[[clang::always_inline]] inline u64 rd64(u8* M, u32 a) {
     if (inArenaN(a, 8)) [[likely]] {
         u64 v;
         memcpy(&v, arenaPtrM(M, a), 8);
@@ -367,7 +372,7 @@ inline u64 rd64(u8* M, u32 a) {
     }
     return (u64(rd32(M, a)) << 32) | rd32(M, a + 4);
 }
-inline void wr8(u8* M, u32 a, u32 v) {
+[[clang::always_inline]] inline void wr8(u8* M, u32 a, u32 v) {
     if (RT_WATCH_HIT(a, 1)) [[unlikely]] watchStore(a, v, 1);
     if (inArena(a)) {
         *arenaPtrM(M, a) = u8(v);
@@ -375,7 +380,7 @@ inline void wr8(u8* M, u32 a, u32 v) {
     }
     wrSlow(a, v, 1);
 }
-inline void wr16(u8* M, u32 a, u32 v) {
+[[clang::always_inline]] inline void wr16(u8* M, u32 a, u32 v) {
     if (RT_WATCH_HIT(a, 2)) [[unlikely]] watchStore(a, v, 2);
     if (inArena(a)) {
         const u16 s = __builtin_bswap16(u16(v));
@@ -384,7 +389,7 @@ inline void wr16(u8* M, u32 a, u32 v) {
     }
     wrSlow(a, v, 2);
 }
-inline void wr32(u8* M, u32 a, u32 v) {
+[[clang::always_inline]] inline void wr32(u8* M, u32 a, u32 v) {
     if (RT_WATCH_HIT(a, 4)) [[unlikely]] watchStore(a, v, 4);
     if (inArena(a)) {
         st32be(arenaPtrM(M, a), v);
@@ -392,7 +397,7 @@ inline void wr32(u8* M, u32 a, u32 v) {
     }
     wrSlow(a, v, 4);
 }
-inline void wr64(u8* M, u32 a, u64 v) {
+[[clang::always_inline]] inline void wr64(u8* M, u32 a, u64 v) {
     if (!RT_WATCH_HIT(a, 8) && inArenaN(a, 8)) [[likely]] {
         v = __builtin_bswap64(v);
         memcpy(arenaPtrM(M, a), &v, 8);
@@ -908,11 +913,11 @@ inline u8* vmHitW(u32, u32) { return nullptr; }
 inline const u8* lcHitR(u32, u32) { return nullptr; }
 inline u8* lcHitW(u32, u32) { return nullptr; }
 #endif
-inline u32 rd8V(u8* M, u32 a) {
+[[clang::always_inline]] inline u32 rd8V(u8* M, u32 a) {
     if (const u8* p = vmHitR(a, 1)) return *p;
     return rd8(M, a);
 }
-inline u32 rd16V(u8* M, u32 a) {
+[[clang::always_inline]] inline u32 rd16V(u8* M, u32 a) {
     if (const u8* p = vmHitR(a, 2)) {
         u16 v;
         memcpy(&v, p, 2);
@@ -920,11 +925,11 @@ inline u32 rd16V(u8* M, u32 a) {
     }
     return rd16(M, a);
 }
-inline u32 rd32V(u8* M, u32 a) {
+[[clang::always_inline]] inline u32 rd32V(u8* M, u32 a) {
     if (const u8* p = vmHitR(a, 4)) return ld32be(p);
     return rd32(M, a);
 }
-inline u64 rd64V(u8* M, u32 a) {
+[[clang::always_inline]] inline u64 rd64V(u8* M, u32 a) {
     if (const u8* p = vmHitR(a, 8)) {
         u64 v;
         memcpy(&v, p, 8);
@@ -932,14 +937,14 @@ inline u64 rd64V(u8* M, u32 a) {
     }
     return rd64(M, a);
 }
-inline void wr8V(u8* M, u32 a, u32 v) {
+[[clang::always_inline]] inline void wr8V(u8* M, u32 a, u32 v) {
     if (u8* p = vmHitW(a, 1)) {
         *p = u8(v);
         return;
     }
     wr8(M, a, v);
 }
-inline void wr16V(u8* M, u32 a, u32 v) {
+[[clang::always_inline]] inline void wr16V(u8* M, u32 a, u32 v) {
     if (u8* p = vmHitW(a, 2)) {
         const u16 s = __builtin_bswap16(u16(v));
         memcpy(p, &s, 2);
@@ -947,14 +952,14 @@ inline void wr16V(u8* M, u32 a, u32 v) {
     }
     wr16(M, a, v);
 }
-inline void wr32V(u8* M, u32 a, u32 v) {
+[[clang::always_inline]] inline void wr32V(u8* M, u32 a, u32 v) {
     if (u8* p = vmHitW(a, 4)) {
         st32be(p, v);
         return;
     }
     wr32(M, a, v);
 }
-inline void wr64V(u8* M, u32 a, u64 v) {
+[[clang::always_inline]] inline void wr64V(u8* M, u32 a, u64 v) {
     if (u8* p = vmHitW(a, 8)) {
         v = __builtin_bswap64(v);
         memcpy(p, &v, 8);
@@ -1030,11 +1035,11 @@ inline void wr32VP(u8* M, u32 a, u32 v) {
 // columns): the locked-cache test inline, then the V form. Without it each one is a call to rdSlow/wrSlow (Rebel
 // Strike in flight: ~57k reads and ~65k writes a frame, 2026-12-02). An access that straddles the cache's end takes the
 // V form and rdSlow/wrSlow, as before. Listed sites only, for the reason the V forms are (9.53: +78 % .text).
-inline u32 rd8L(u8* M, u32 a) {
+[[clang::always_inline]] inline u32 rd8L(u8* M, u32 a) {
     if (const u8* p = lcHitR(a, 1)) return *p;
     return rd8V(M, a);
 }
-inline u32 rd16L(u8* M, u32 a) {
+[[clang::always_inline]] inline u32 rd16L(u8* M, u32 a) {
     if (const u8* p = lcHitR(a, 2)) {
         u16 v;
         memcpy(&v, p, 2);
@@ -1042,22 +1047,22 @@ inline u32 rd16L(u8* M, u32 a) {
     }
     return rd16V(M, a);
 }
-inline u32 rd32L(u8* M, u32 a) {
+[[clang::always_inline]] inline u32 rd32L(u8* M, u32 a) {
     if (const u8* p = lcHitR(a, 4)) return ld32be(p);
     return rd32V(M, a);
 }
-inline u64 rd64L(u8* M, u32 a) {
+[[clang::always_inline]] inline u64 rd64L(u8* M, u32 a) {
     if (const u8* p = lcHitR(a, 8)) return (u64(ld32be(p)) << 32) | ld32be(p + 4);
     return rd64V(M, a);
 }
-inline void wr8L(u8* M, u32 a, u32 v) {
+[[clang::always_inline]] inline void wr8L(u8* M, u32 a, u32 v) {
     if (u8* p = lcHitW(a, 1)) {
         *p = u8(v);
         return;
     }
     wr8V(M, a, v);
 }
-inline void wr16L(u8* M, u32 a, u32 v) {
+[[clang::always_inline]] inline void wr16L(u8* M, u32 a, u32 v) {
     if (u8* p = lcHitW(a, 2)) {
         const u16 s = __builtin_bswap16(u16(v));
         memcpy(p, &s, 2);
@@ -1065,14 +1070,14 @@ inline void wr16L(u8* M, u32 a, u32 v) {
     }
     wr16V(M, a, v);
 }
-inline void wr32L(u8* M, u32 a, u32 v) {
+[[clang::always_inline]] inline void wr32L(u8* M, u32 a, u32 v) {
     if (u8* p = lcHitW(a, 4)) {
         st32be(p, v);
         return;
     }
     wr32V(M, a, v);
 }
-inline void wr64L(u8* M, u32 a, u64 v) {
+[[clang::always_inline]] inline void wr64L(u8* M, u32 a, u64 v) {
     if (u8* p = lcHitW(a, 8)) {
         st32be(p, u32(v >> 32));
         st32be(p + 4, u32(v));
