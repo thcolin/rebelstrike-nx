@@ -61,5 +61,31 @@ inline void store(uint8_t* p, double v, float scale) {
     else stBe16(p, uint16_t(quantize<int16_t>(v, scale)));
 }
 
+// Red Three: the same conversions with the type t (4-7) as a value, for the inline pair in ctx.h (psqLdQi, psqStQi):
+// no switch, the size and the signedness come from t's bits (t & 1: 16-bit, t & 2: signed), as Dolphin's
+// GenerateQuantizedLoads picks UXTL/SXTL then UCVTF/SCVTF per type (JitArm64/JitAsm.cpp) but without its routine table.
+// The GQR values are runtime values in Rebel Strike's vertex routines (f_8003FC18 ...): their callers set GQR1-7 from
+// the vertex format, so the type cannot be chosen at compile time.
+inline uint32_t bytesT(uint32_t t) { return 1u + (t & 1); }
+// reads 2 bytes even for an 8-bit type: the caller checks 4 bytes at the pair's address
+inline float loadT(const uint8_t* p, uint32_t t, float scale) {
+    const uint32_t raw = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16);
+    const uint32_t sh = (t & 1) ? 16 : 24;
+    const float v = (t & 2) ? float(int32_t(raw) >> sh) : float(raw >> sh);
+    return v * scale;
+}
+inline void storeT(uint8_t* p, uint32_t t, float v, float scale) {
+    static constexpr float lo[4] = {0.0f, 0.0f, -128.0f, -32768.0f}, hi[4] = {255.0f, 65535.0f, 127.0f, 32767.0f};
+    float f = v * scale;
+    if (!(f >= lo[t & 3])) f = lo[t & 3];  // also NaN (quantize)
+    if (f > hi[t & 3]) f = hi[t & 3];
+    const int32_t i = int32_t(f);  // in range: the low 8 or 16 bits are T(f)
+    if (t & 1) {
+        p[0] = uint8_t(i >> 8);
+        p[1] = uint8_t(i);
+    } else
+        p[0] = uint8_t(i);
+}
+
 }  // namespace psq
 }  // namespace rt

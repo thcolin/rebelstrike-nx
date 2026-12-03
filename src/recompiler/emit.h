@@ -28,6 +28,7 @@ private:
     // filled in once the body is complete (see function()).
     void out(std::string& o, const std::string& s) const;
     static bool canClobber(const std::string& s);  // the call may change guest registers
+    static std::string hoistGqrs(std::string& body);  // Red Three: GQR1-7 read once at entry (emit.cpp)
 
     const Image& img_;
     const Analysis& an_;

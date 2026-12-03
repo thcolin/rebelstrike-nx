@@ -2029,9 +2029,45 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
         }
         if (!g_live) body.swap(out);  // RL-NX (Stage 11): the liveness expansion swapped already
     }
+    o += hoistGqrs(body);  // Red Three
     if (needEntryGoto) o += fmt("    goto L_%08X;\n", f.entry);
     o += body;
     o += "}\n\n";
+}
+
+// Red Three: GQR1-7 read once, at entry, in a function that cannot change them. Rebel Strike's vertex routines
+// (f_8003FC18, f_80040030 ...) run psq_l/psq_st through GQRs their callers set from the vertex format, in loops, and
+// c.gqr[n] was read again at every pair: a store through M may alias Ctx, so Clang could not keep it in a register.
+// Like Dolphin's constant-GQR blocks (Jit64/JitArm64 DoJit: a block that uses a GQR and does not modify it), but on
+// the value rather than the type: the type still varies between calls. A function qualifies for GQR n when it has no
+// mtspr GQRn (`c.gqr[n] =`) and no call that can run guest code other than a safepoint or a tail call
+// (`f_X(c); return;`, after which the function no longer reads anything). A safepoint returns with the thread's own
+// GQRs: an exception handler restores them with its context (OSContext keeps GQR1-7), and so does a thread switch.
+// R2RECOMP_GQRHOIST=0 turns it off.
+bool g_gqrHoist = true;
+unsigned long long g_gqrHoisted = 0;
+std::string Emitter::hoistGqrs(std::string& body) {
+    if (!g_gqrHoist || body.find("c.gqr[") == std::string::npos) return "";
+    std::string t = body;
+    for (size_t k = t.find("psq"); k != std::string::npos; k = t.find("psq", k + 1)) {  // every psq form takes c for the GQR
+        size_t e = k + 3;
+        while (e < t.size() && std::isalpha(static_cast<unsigned char>(t[e]))) e++;
+        if (t.compare(e, 2, "(c") == 0) t.replace(k, e + 2 - k, "pure_(x");
+    }
+    for (size_t k = t.find("safepoint(c"); k != std::string::npos; k = t.find("safepoint(c", k)) t.replace(k, 11, "pure_(x");
+    for (size_t k = t.find("(c); return;"); k != std::string::npos; k = t.find("(c); return;", k + 1))
+        if (k >= 10 && t.compare(k - 10, 2, "f_") == 0) t[k + 1] = 'x';  // a tail call f_XXXXXXXX(c); return;
+    if (canClobber(t)) return "";
+    std::string decl;
+    for (u32 n = 1; n < 8; n++) {
+        const std::string use = fmt("c.gqr[%u]", n);
+        if (body.find(use) == std::string::npos || body.find(use + " =") != std::string::npos) continue;
+        const std::string local = fmt("gq%u", n);
+        for (size_t k = body.find(use); k != std::string::npos; k = body.find(use, k + local.size())) body.replace(k, use.size(), local);
+        decl += fmt("    const u32 %s = c.gqr[%u];\n", local.c_str(), n);
+        g_gqrHoisted++;
+    }
+    return decl;
 }
 
 // RL-NX: statements that may change guest registers. The carry/divide/shift/PSQ/memory-maintenance
@@ -2112,6 +2148,8 @@ bool Emitter::write(const std::string& outDir, int files) {
         g_so0 = !(so && *so == '0');
         const char* gq = getenv("R2RECOMP_GQR0");  // RL-NX (Stage 1)
         g_gqr0Const = !(gq && *gq == '0');
+        const char* gh = getenv("R2RECOMP_GQRHOIST");  // Red Three
+        g_gqrHoist = !(gh && *gh == '0');
     }
     g_live = g_live && g_summOn;  // RL-NX (Stage 11): the read sets need the summaries
     for (u32 n : {1u, 2u, 13u}) g_abiArgs.set(n);  // RL-NX (Stage 11): the ABI2 indirect-call reads
@@ -2269,6 +2307,7 @@ bool Emitter::write(const std::string& outDir, int files) {
     if (g_abiOn)  // RL-NX (Stage 1)
         fprintf(stderr, "r2recomp: ABI write-back: %llu return stores left out\n", (unsigned long long)g_retSaved);
     if (g_gqr0Const) fprintf(stderr, "r2recomp: GQR0 constant (plain floats)\n");  // RL-NX (Stage 1)
+    if (g_gqrHoist) fprintf(stderr, "r2recomp: %llu GQR reads hoisted to function entry\n", g_gqrHoisted);  // Red Three
     if (g_so0) fprintf(stderr, "r2recomp: XER[SO] constant 0\n");  // RL-NX (Stage 11)
     if (g_sdaFast) fprintf(stderr, "r2recomp: small data: %llu r2/r13 accesses take the stack forms\n", g_sdaSites);  // RL-NX (Stage 11)
     if (g_fastmem)  // RL-NX (Stage 11)

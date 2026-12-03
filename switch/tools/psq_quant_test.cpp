@@ -1,6 +1,7 @@
 // RL-NX (Stage 12): checks psq_quant.h, the quantization psqLoadQv/psqStoreQv (cpu.cpp) run, against the
 // definition written out independently: every quantized type, every scale field, chosen values (exact, fractions,
 // halves, saturation at both ends, infinities, NaN, negative zero), and the big-endian layout of each element.
+// Red Three: and the type-as-value forms loadT/storeT of the inline pair (ctx.h psqLdQi/psqStQi) against load<T>/store<T>.
 //   c++ -std=c++20 -O2 -Isrc/runtime switch/tools/psq_quant_test.cpp -o /tmp/psq_quant_test && /tmp/psq_quant_test
 #include "psq_quant.h"
 
@@ -73,6 +74,21 @@ static void checkType(const char* name) {
             psq::store<Ty>(c, double(psq::load<Ty>(b, q.load[field])), q.store[field]);
             CHECK(std::memcmp(b, c, n) == 0, "%s round trip field %u int %lld", name, field, (long long)i);
         }
+        // Red Three: loadT/storeT (the inline pair of ctx.h) give the bytes and values of load<T>/store<T>
+        CHECK(psq::bytesT(Ty) == n, "%s bytesT", name);
+        for (int64_t i = lo; i <= hi; i++) {
+            uint8_t b[3] = {0, 0, 0x5A};  // a 1-byte type reads the next byte too: it must not change the value
+            if (n == 1) b[0] = uint8_t(i);
+            else b[0] = uint8_t(uint16_t(i) >> 8), b[1] = uint8_t(i);
+            const float want = psq::load<Ty>(b, q.load[field]), got = psq::loadT(b, Ty, q.load[field]);
+            CHECK(std::memcmp(&want, &got, 4) == 0, "%s loadT field %u int %lld: %.9g, want %.9g", name, field, (long long)i, got, want);
+        }
+        for (const double v : vals) {
+            uint8_t want[3] = {0xAA, 0xAA, 0xAA}, got[3] = {0xAA, 0xAA, 0xAA};
+            psq::store<Ty>(want, v, q.store[field]);
+            psq::storeT(got, Ty, float(v), q.store[field]);
+            CHECK(std::memcmp(want, got, 3) == 0, "%s storeT field %u value %.9g", name, field, v);
+        }
     }
 }
 
@@ -85,6 +101,6 @@ int main() {
         std::printf("psq_quant_test: %d failures\n", s_fail);
         return 1;
     }
-    std::printf("psq_quant_test: ok (u8 u16 s8 s16, 64 scales each)\n");
+    std::printf("psq_quant_test: ok (u8 u16 s8 s16, 64 scales each, loadT/storeT)\n");
     return 0;
 }

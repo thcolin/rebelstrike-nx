@@ -490,13 +490,13 @@ u32 fctiw(Ctx& c, double v, bool truncate) {
 }
 
 using psq::quantize;  // RL-NX (Stage 12): the conversions live in psq_quant.h (switch/tools/psq_quant_test.cpp)
-static const psq::QuantScales s_quant;
+const psq::QuantScales g_psqScales;  // Red Three: ctx.h reads it too (psqLdQi, psqStQi)
 
 void psqLoadQ(Ctx& c, u32 fd, u32 a, bool w, u32 gqr) {
     rl_pm.psqLdQ++;  // RL-NX: PERF LOG - quantized loads leave the inline float path
     const u32 type = (gqr >> 16) & 7;
     double p0, p1 = 1.0;
-    const float scale = s_quant.load[(gqr >> 24) & 0x3F];
+    const float scale = g_psqScales.load[(gqr >> 24) & 0x3F];
     switch (type) {
     case 4:
         p0 = float(rd8(a)) * scale;
@@ -526,7 +526,7 @@ void psqLoadQ(Ctx& c, u32 fd, u32 a, bool w, u32 gqr) {
 void psqStoreQ(Ctx& c, u32 fs, u32 a, bool w, u32 gqr) {
     rl_pm.psqStQ++;  // RL-NX: PERF LOG - quantized stores leave the inline float path
     const u32 type = gqr & 7;
-    const float scale = s_quant.store[(gqr >> 8) & 0x3F];
+    const float scale = g_psqScales.store[(gqr >> 8) & 0x3F];
     const double p0 = c.f[fs], p1 = c.ps1[fs];
     switch (type) {
     case 4:
@@ -559,7 +559,7 @@ void psqStoreQ(Ctx& c, u32 fs, u32 a, bool w, u32 gqr) {
 // its pixels through quantized psq_st into the locked cache, and each one went psqStoreQv -> psqStoreQ -> wrSlow
 // once per element (00:56 menu profile: ~15 ms of a 67 ms frame in those three plus psqLoadQ/Qv). For an access
 // that lies inside one arena view, the locked cache or one VM page, the host pointer is found once and the pair is
-// converted and stored right there, with the same conversions as psqLoadQ/psqStoreQ (quantize, s_quant, s2d/d2s);
+// converted and stored right there, with the same conversions as psqLoadQ/psqStoreQ (quantize, g_psqScales, s2d/d2s);
 // anything else (IO, a page split, a watched address) takes the old path below.
 namespace {
 inline u8* psqHostPtr(u32 a, u32 n, bool write) {
@@ -579,7 +579,7 @@ bool psqLdDirect(u32 a, bool w, u32 gqr, double out[2]) {
     const u8* p = psqHostPtr(a, w ? one : 2 * one, false);
     if (!p) return false;
     rl_pm.psqLdQ++;
-    const float scale = s_quant.load[(gqr >> 24) & 0x3F];
+    const float scale = g_psqScales.load[(gqr >> 24) & 0x3F];
     out[0] = psq::load<T>(p, scale);
     out[1] = w ? 1.0 : psq::load<T>(p + one, scale);
     return true;
@@ -598,7 +598,7 @@ bool psqStDirect(u32 a, bool w, u32 gqr, double p0, double p1) {
     u8* p = pipe ? gp : RT_WATCH_HIT(a, n) ? nullptr : psqHostPtr(a, n, true);
     if (!p) return false;
     rl_pm.psqStQ++;
-    const float scale = s_quant.store[(gqr >> 8) & 0x3F];
+    const float scale = g_psqScales.store[(gqr >> 8) & 0x3F];
     psq::store<T>(p, p0, scale);
     if (!w) psq::store<T>(p + one, p1, scale);
     if (pipe) {  // RL-NX (Stage 4): n <= 4 from below 32: inside the 64-byte buffer

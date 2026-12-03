@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "psq_quant.h"
 #include "sjlj.h"
 
 namespace rt {
@@ -812,6 +813,31 @@ void psqStoreQv(Ctx& c, u32 addr, bool w, u32 gqr, double p0, double p1);
 struct PsPair {
     double a, b;
 };
+// Red Three: the quantized pair (types 4-7) inline, for an access inside one arena view. psqLoadQv/psqStoreQv were a
+// call per pair from the vertex routines (f_8003FC18, f_8003FA74, f_80040030: ~2.3 ms a frame in flight), and the call
+// made the caller spill its live FPR locals. Same conversions as psqLdDirect/psqStDirect (psq_quant.h loadT/storeT,
+// checked against load<T>/store<T> by switch/tools/psq_quant_test.cpp). 4 bytes are tested so that the 2-byte read of
+// loadT never leaves the view. Anything else (the locked cache, VM, IO, a watched address) takes psqLoadQv/psqStoreQv,
+// whose PERF LOG counters (psq_ld_q / psq_st_q) now count only those.
+extern const psq::QuantScales g_psqScales RT_HIDDEN;  // cpu.cpp
+[[clang::always_inline]] inline bool psqLdQi(u8* M, u32 addr, bool w, u32 gqr, float& a, float& b) {
+    if (!inArenaN(addr, 4)) [[unlikely]] return false;
+    const u8* q = arenaPtrM(M, addr);
+    const u32 t = (gqr >> 16) & 7;
+    const float s = g_psqScales.load[(gqr >> 24) & 0x3F];
+    a = psq::loadT(q, t, s);
+    b = w ? 1.0f : psq::loadT(q + psq::bytesT(t), t, s);
+    return true;
+}
+[[clang::always_inline]] inline bool psqStQi(u8* M, u32 addr, bool w, u32 gqr, float f0, float f1) {
+    const u32 t = gqr & 7, one = psq::bytesT(t);
+    if (RT_WATCH_HIT(addr, 2 * one) || !inArenaN(addr, 4)) [[unlikely]] return false;
+    u8* q = arenaPtrM(M, addr);
+    const float s = g_psqScales.store[(gqr >> 8) & 0x3F];
+    psq::storeT(q, t, f0, s);
+    if (!w) psq::storeT(q + one, t, f1, s);
+    return true;
+}
 [[clang::always_inline]] inline PsPair psqLd(Ctx& c, u8* M, u32 addr, bool w, u32 gqr) {
     if (((gqr >> 16) & 7) < 4) [[likely]] {
         if (inArenaN(addr, 8)) [[likely]] {  // one test for the pair
@@ -821,6 +847,8 @@ struct PsPair {
         const double p0 = s2d(rd32(M, addr));
         return {p0, w ? 1.0 : s2d(rd32(M, addr + 4))};
     }
+    float qa, qb;  // Red Three: the quantized pair inline (psqLdQi)
+    if (psqLdQi(M, addr, w, gqr, qa, qb)) [[likely]] return {double(qa), double(qb)};
     double t[2];
     psqLoadQv(c, addr, w, gqr, t);
     return {t[0], t[1]};
@@ -837,6 +865,7 @@ struct PsPair {
         if (!w) wr32P(M, addr + 4, d2s(f1));
         return;
     }
+    if (psqStQi(M, addr, w, gqr, float(f0), float(f1))) [[likely]] return;  // Red Three: the quantized pair inline
     psqStoreQv(c, addr, w, gqr, f0, f1);
 }
 
@@ -855,6 +884,8 @@ struct PsPairF {
         const float p0 = bflt(rd32(M, addr));
         return {p0, w ? 1.0f : bflt(rd32(M, addr + 4))};
     }
+    float qa, qb;  // Red Three: the quantized pair inline (psqLdQi)
+    if (psqLdQi(M, addr, w, gqr, qa, qb)) [[likely]] return {qa, qb};
     double t[2];
     psqLoadQv(c, addr, w, gqr, t);
     return {float(t[0]), float(t[1])};
@@ -871,6 +902,7 @@ struct PsPairF {
         if (!w) wr32P(M, addr + 4, fbits(f1));
         return;
     }
+    if (psqStQi(M, addr, w, gqr, f0, f1)) [[likely]] return;  // Red Three: the quantized pair inline
     psqStoreQv(c, addr, w, gqr, double(f0), double(f1));
 }
 
