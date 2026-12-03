@@ -226,7 +226,14 @@ void (*s_gpDrainBridge)() = nullptr;  // the bridge worker has run everything qu
 // (s_cpRpVis) - all of them consumed: the true one. A list is run with its chunk, so the game still sees the pointer
 // past a call only once the worker has run the list. The internal pointer (watermark interrupts, breakpoint) moves
 // at once as before. Off: the drain.
+// Off by default for Rebel Strike: with it on and the GP thread on, the game waited for good after the Factor 5 logo,
+// the GP stopped on its breakpoint with no draw done pending (debug runs gp3/gp4, freeze_82.txt); off, it reaches the
+// menu and flies (gp-nolag, fly-gp).
+#if defined(R2_GAME_GLRE64)
+bool s_cpLag = false;
+#else
 bool s_cpLag = true;
+#endif
 u64 (*s_gpWritePos)() = nullptr;  // bridge: ring position after everything queued so far
 u64 (*s_gpReadPos)() = nullptr;   // bridge: ring position the worker has consumed
 struct LagEntry {

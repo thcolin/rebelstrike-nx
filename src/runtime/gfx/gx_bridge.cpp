@@ -679,15 +679,9 @@ void bridgeStartWorker() {
     gxSetGpThread(gpChunkSink, gpDlSink, gpKick, gpDrainAll, gpFence);
     gxSetGpDrain(bridgeDrainCpRead);  // RL-NX (Stage 6): raw mode's CP register reads wait for the worker
     gxSetGpProgress(ringWritePos, ringReadPos);  // RL-NX (Stage 11): CP LAG's progress
-    // Off by default for Rebel Strike: its draw-done interrupt must come after the game registers the frame with
-    // its GP queue (hw.cpp raiseFinish, the Hoth soft freeze), which the delay on the game thread ensures and an
-    // event posted by the worker does not. With it on, the game waited for good after the Factor 5 logo, in six
-    // runs out of six; off, in none of six.
-#if defined(R2_GAME_GLRE64)
-    constexpr bool kGpDefault = false;
-#else
+    // On for Rebel Strike too since CP LAG is off for it (gx_fifo.cpp s_cpLag): the wait after the Factor 5 logo
+    // (six runs out of six) came from CP LAG, not from the worker posting the PE events.
     constexpr bool kGpDefault = true;
-#endif
     const char* g = getenv("R2_GP_THREAD");
     const bool gp = on && (g && *g ? *g != '0' : kGpDefault) && !envFlag("R2_DETERMINISTIC");
     gxGpSetAsync(gp);
