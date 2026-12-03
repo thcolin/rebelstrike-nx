@@ -49,6 +49,19 @@ structures that keep coming up. The agents in `.claude/agents/` point here.
   screen, halve the range. About 10 minutes a build; 13 builds went from the whole game to four
   functions. Then diff the generated code with and without the full store on those: the caller that
   reloads a slot only with the full store is the one that relies on it.
+- hbmenu's netloader keeps every NRO it receives as `sdmc:/switch/<file name>.nro`. A day of test builds
+  filled a 512 GB card: writes then failed with `ftruncate: err=5 I/O error` at the netloader, FTP uploads
+  stalled, and a memory card put back by FTP was half written (two reads, two different files).
+  `fsck_msdos -n` on the card shows the free space. Delete the received copy after each run, and the
+  `logs/profile-*.txt` once fetched.
+- When sys-botbase's presses stop reaching the HOME menu or hbmenu (the cursor does not move),
+  `detachController` and one more press bring them back. Closing the game through the HOME modal: check on a
+  screenshot that the focus is on "Quitter" before sending A.
+- `switch/build.sh` copies each build's .elf to `debug/RL-NX-HHMM.elf` (about 400 MB each): keep only the
+  ones a profile or a census still needs.
+- A freeze where the game still presents the same picture (no draws, frames still counted) writes
+  `logs/freeze_*.txt` at the first "guest still quiet" (`switch/src/host_switch.cpp`): the GP FIFO, its
+  breakpoint, the PE and the guest threads.
 
 ## Sam's PC
 
