@@ -26,6 +26,18 @@ structures that keep coming up. The agents in `.claude/agents/` point here.
 - Frame dumps: `gx_frame_<n>.png` is the game's picture as rendered, `_screen.png` the same
   stretched as the screen shows it, `_efb<i>.png` each whole EFB read back, `.txt` every command.
 
+## On the Switch (rogue-squadron-nx)
+
+- Scripted input: `R2_INPUT` (`src/runtime/input.cpp:55`) in `config/settings.cfg` injects presses into
+  the game itself; sys-botbase's virtual controller does not reach it. Times count polls, so they follow
+  the game's own pace. `R2_UNLOCKS=<s>:2` opens every mission. A script that creates or erases a profile
+  writes to the memory card on the SD: copy `saves/GLRE64_A.raw` first and put it back after.
+- RL-NX's ABI-only write-back (`src/recompiler/emit.cpp`, `abiLive`) assumes every function follows the
+  EABI. Rebel Strike has hand-written routines that hand volatile registers back (the display-list walkers
+  0x8003C5C4-0x8003CD14: `findNonAbi` now catches those). Any strange crash or wrong data on the Switch is
+  first tried with a generation under `R2RECOMP_ABI=0`: the menu movie's colours are right that way and
+  wrong with the write-back on (December 2026), the cause not found yet.
+
 ## Sam's PC
 
 - Logs: `Testing\Playtesting\user\logs` (`redthree_<date>_<time>.log`; `freeze_<t>.txt` written
