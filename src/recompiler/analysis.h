@@ -39,6 +39,8 @@ struct Config {
     std::set<uint32_t> abiHooks;             // RL-NX (Stage 9): hle hooks that keep their callers' call-site summaries
     std::set<uint32_t> fmFns;                // RL-NX (Stage 11): fastmem: functions whose accesses stay tested ("F <entry>")
     std::set<uint32_t> fmSites;              // RL-NX (Stage 11): fastmem: guest pcs whose accesses stay tested (fmchecked.txt)
+    std::set<uint32_t> lcFns;                // RL-NX (Stage 12): functions whose every access gets the locked-cache forms ("F <entry>")
+    std::set<uint32_t> lcSites;              // RL-NX (Stage 12): guest pcs whose accesses get the inline locked-cache forms (lcsites.txt)
     std::vector<uint32_t> embedded;          // layout.txt "embedded <addr>": DOL images inside the DOL
     std::vector<uint32_t> embeddedZlib;      // layout.txt "embedded_zlib <addr>": the same, zlib-compressed
     bool load(const std::string& dir);

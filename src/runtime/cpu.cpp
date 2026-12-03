@@ -13,6 +13,7 @@
 #include "table.h"
 #include "hw/gx_fifo.h"
 #include "perfmon.h"  // RL-NX: PERF LOG counters (quantized psq, locked cache DMA)
+#include "psq_quant.h"  // RL-NX (Stage 12)
 #include <string>
 
 namespace rt {
@@ -488,20 +489,8 @@ u32 fctiw(Ctx& c, double v, bool truncate) {
     return u32(s32(r));
 }
 
-static inline s32 sext6(u32 v) { return (v & 0x20) ? s32(v | ~0x3Fu) : s32(v); }
-
-// GQR scale fields (6-bit signed exponents) -> 2^-e for loads, 2^e for stores. A table: ldexp
-// was a hot spot (psq_l runs for most float loads in the game's vector code).
-struct QuantScales {
-    float load[64], store[64];
-    QuantScales() {
-        for (u32 i = 0; i < 64; i++) {
-            load[i] = std::ldexp(1.0f, -sext6(i));
-            store[i] = std::ldexp(1.0f, sext6(i));
-        }
-    }
-};
-static const QuantScales s_quant;
+using psq::quantize;  // RL-NX (Stage 12): the conversions live in psq_quant.h (switch/tools/psq_quant_test.cpp)
+static const psq::QuantScales s_quant;
 
 void psqLoadQ(Ctx& c, u32 fd, u32 a, bool w, u32 gqr) {
     rl_pm.psqLdQ++;  // RL-NX: PERF LOG - quantized loads leave the inline float path
@@ -532,15 +521,6 @@ void psqLoadQ(Ctx& c, u32 fd, u32 a, bool w, u32 gqr) {
     }
     c.f[fd] = p0;
     c.ps1[fd] = p1;
-}
-
-template <typename T>
-static T quantize(double v, float scale) {
-    float f = float(v) * scale;
-    const float lo = float(std::numeric_limits<T>::min()), hi = float(std::numeric_limits<T>::max());
-    if (!(f >= lo)) f = lo;  // also NaN
-    if (f > hi) f = hi;
-    return T(f);
 }
 
 void psqStoreQ(Ctx& c, u32 fs, u32 a, bool w, u32 gqr) {
@@ -591,36 +571,55 @@ inline u8* psqHostPtr(u32 a, u32 n, bool write) {
     if (isVm(a) && !crossesPage(a, n)) return write ? vmw(a) : vmr(a);
     return nullptr;
 }
-inline u32 psqBytes(u32 type, bool w) {
-    const u32 one = type == 4 || type == 6 ? 1 : type == 5 || type == 7 ? 2 : 4;
-    return w ? one : one * 2;
+// RL-NX (Stage 12): one direct path per quantized type (psq_quant.h), chosen by one switch on the GQR type: the size, the
+// host pointer and the conversion no longer branch on the type again for each element.
+template <u32 T>
+bool psqLdDirect(u32 a, bool w, u32 gqr, double out[2]) {
+    constexpr u32 one = psq::size<T>();
+    const u8* p = psqHostPtr(a, w ? one : 2 * one, false);
+    if (!p) return false;
+    rl_pm.psqLdQ++;
+    const float scale = s_quant.load[(gqr >> 24) & 0x3F];
+    out[0] = psq::load<T>(p, scale);
+    out[1] = w ? 1.0 : psq::load<T>(p + one, scale);
+    return true;
 }
-inline u16 ldBe16(const u8* p) { return u16((u16(p[0]) << 8) | p[1]); }
-inline void stBe16(u8* p, u16 v) {
-    p[0] = u8(v >> 8);
-    p[1] = u8(v);
+// RL-NX (Stage 12): the gather pipe is tested first: the vertex routines (f_8003FA74 ...) store their quantized pairs
+// there, and the arena, the locked cache and the VM region (psqHostPtr) never contain 0xCC008000, so the order does not
+// change which path an address takes.
+template <u32 T>
+bool psqStDirect(u32 a, bool w, u32 gqr, double p0, double p1) {
+    constexpr u32 one = psq::size<T>();
+    const u32 n = w ? one : 2 * one;
+    // RL-NX (Stage 4): a quantized pair into the gather pipe (the explosions' particle vertices, ~180,000 a frame at
+    // 13:28) is converted straight into the gather buffer, as the elements' wr8/wr16 would put them
+    u8* const gp = g_gpCur;
+    const bool pipe = (a & 0xFFFFFFF8u) == 0xCC008000u && gp < g_gpLimitP;
+    u8* p = pipe ? gp : RT_WATCH_HIT(a, n) ? nullptr : psqHostPtr(a, n, true);
+    if (!p) return false;
+    rl_pm.psqStQ++;
+    const float scale = s_quant.store[(gqr >> 8) & 0x3F];
+    psq::store<T>(p, p0, scale);
+    if (!w) psq::store<T>(p + one, p1, scale);
+    if (pipe) {  // RL-NX (Stage 4): n <= 4 from below 32: inside the 64-byte buffer
+        g_gpCur = gp + n;
+        if (gp + n >= g_gpLimitP) gxGatherBurst();
+    }
+    return true;
 }
 }  // namespace
 
+// psqLd/psqSt (ctx.h) call these for the quantized types only (4-7); any other type takes the generic path below.
 void psqLoadQv(Ctx& c, u32 a, bool w, u32 gqr, double out[2]) {
-    {  // RL-NX (9.57): the direct path (see above)
-        const u32 type = (gqr >> 16) & 7;
-        if (u8* p = psqHostPtr(a, psqBytes(type, w), false)) {
-            rl_pm.psqLdQ++;
-            const float scale = s_quant.load[(gqr >> 24) & 0x3F];
-            double p0, p1 = 1.0;
-            switch (type) {
-            case 4: p0 = float(p[0]) * scale; if (!w) p1 = float(p[1]) * scale; break;
-            case 5: p0 = float(ldBe16(p)) * scale; if (!w) p1 = float(ldBe16(p + 2)) * scale; break;
-            case 6: p0 = float(s8(p[0])) * scale; if (!w) p1 = float(s8(p[1])) * scale; break;
-            case 7: p0 = float(s16(ldBe16(p))) * scale; if (!w) p1 = float(s16(ldBe16(p + 2))) * scale; break;
-            default: p0 = s2d(ld32be(p)); if (!w) p1 = s2d(ld32be(p + 4)); break;
-            }
-            out[0] = p0;
-            out[1] = p1;
-            return;
-        }
+    bool done = false;  // RL-NX (9.57, Stage 12): the direct path (see above)
+    switch ((gqr >> 16) & 7) {
+    case 4: done = psqLdDirect<4>(a, w, gqr, out); break;
+    case 5: done = psqLdDirect<5>(a, w, gqr, out); break;
+    case 6: done = psqLdDirect<6>(a, w, gqr, out); break;
+    case 7: done = psqLdDirect<7>(a, w, gqr, out); break;
+    default: break;
     }
+    if (done) return;
     const double s0 = c.f[0], s1 = c.ps1[0];
     psqLoadQ(c, 0, a, w, gqr);
     out[0] = c.f[0];
@@ -629,31 +628,15 @@ void psqLoadQv(Ctx& c, u32 a, bool w, u32 gqr, double out[2]) {
     c.ps1[0] = s1;
 }
 void psqStoreQv(Ctx& c, u32 a, bool w, u32 gqr, double p0, double p1) {
-    {  // RL-NX (9.57): the direct path (see psqLoadQv)
-        const u32 type = gqr & 7, n = psqBytes(type, w);
-        u8* p = RT_WATCH_HIT(a, n) ? nullptr : psqHostPtr(a, n, true);
-        // RL-NX (Stage 4): a quantized pair into the gather pipe (the explosions' particle vertices, ~180,000 a
-        // frame at 13:28) is converted straight into the gather buffer, as the elements' wr8/wr16 would put them
-        u8* const gp = g_gpCur;
-        const bool pipe = !p && (a & 0xFFFFFFF8u) == 0xCC008000u && gp < g_gpLimitP;
-        if (pipe) p = gp;
-        if (p) {
-            rl_pm.psqStQ++;
-            const float scale = s_quant.store[(gqr >> 8) & 0x3F];
-            switch (type) {
-            case 4: p[0] = quantize<u8>(p0, scale); if (!w) p[1] = quantize<u8>(p1, scale); break;
-            case 5: stBe16(p, quantize<u16>(p0, scale)); if (!w) stBe16(p + 2, quantize<u16>(p1, scale)); break;
-            case 6: p[0] = u8(quantize<s8>(p0, scale)); if (!w) p[1] = u8(quantize<s8>(p1, scale)); break;
-            case 7: stBe16(p, u16(quantize<s16>(p0, scale))); if (!w) stBe16(p + 2, u16(quantize<s16>(p1, scale))); break;
-            default: st32be(p, d2s(p0)); if (!w) st32be(p + 4, d2s(p1)); break;
-            }
-            if (pipe) {  // RL-NX (Stage 4): n <= 8 from below 32: inside the 64-byte buffer
-                g_gpCur = gp + n;
-                if (gp + n >= g_gpLimitP) gxGatherBurst();
-            }
-            return;
-        }
+    bool done = false;  // RL-NX (9.57, Stage 12): the direct path (see psqLoadQv)
+    switch (gqr & 7) {
+    case 4: done = psqStDirect<4>(a, w, gqr, p0, p1); break;
+    case 5: done = psqStDirect<5>(a, w, gqr, p0, p1); break;
+    case 6: done = psqStDirect<6>(a, w, gqr, p0, p1); break;
+    case 7: done = psqStDirect<7>(a, w, gqr, p0, p1); break;
+    default: break;
     }
+    if (done) return;
     const double s0 = c.f[0], s1 = c.ps1[0];
     c.f[0] = p0;
     c.ps1[0] = p1;

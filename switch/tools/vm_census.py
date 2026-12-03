@@ -18,6 +18,11 @@
 # reads those columns instead and writes config/GSWE64/fmchecked.txt (the sites r2recomp R2RECOMP_FASTMEM=1 keeps
 # tested), with --min 1 by default:
 #   py -3 switch/tools/vm_census.py <vmcensus.txt / fmcensus.txt ...> --elf <elf> --fastmem [--merge]
+#
+# RL-NX (Stage 12): and two more, the site's locked-cache accesses (0xE0000000, 16 KiB). --lc reads those and writes
+# config/GSWE64/lcsites.txt (pass --out config/GLRE64/lcsites.txt for Rebel Strike), the sites r2recomp gives the
+# inline locked-cache forms (ctx.h rd32L ...), with --min 2000 by default:
+#   py -3 switch/tools/vm_census.py <vmcensus.txt ...> --elf <elf> --lc [--merge]
 import argparse
 import bisect
 import os
@@ -37,7 +42,7 @@ def nm_addr(elf, sym):
     sys.exit("vm_census: %s not in %s" % (sym, elf))
 
 
-def read_census(path, other=False):  # RL-NX (Stage 11): other - columns 4 and 5
+def read_census(path, cols=(1, 2)):  # RL-NX (Stage 11): other - columns 3 and 4; Stage 12: locked cache - 5 and 6
     anchor = None
     hits = []
     for line in open(path, encoding="utf-8", errors="replace"):
@@ -49,12 +54,8 @@ def read_census(path, other=False):  # RL-NX (Stage 11): other - columns 4 and 5
         elif p[0] == "lost":
             if int(p[1]):
                 print("vm_census: %s lost %s hits (table full)" % (path, p[1]))
-        elif len(p) >= 3:  # RL-NX (Stage 11): 5 columns since Stage 11
-            if other:
-                if len(p) >= 5:
-                    hits.append((int(p[0], 16), int(p[3]), int(p[4])))
-            else:
-                hits.append((int(p[0], 16), int(p[1]), int(p[2])))
+        elif len(p) > cols[1]:  # RL-NX (Stage 11): 5 columns since Stage 11; Stage 12: 7
+            hits.append((int(p[0], 16), int(p[cols[0]]), int(p[cols[1]])))
     if anchor is None:
         sys.exit("vm_census: no anchor line in " + path)
     return anchor, hits
@@ -85,16 +86,20 @@ def main():
     ap.add_argument("--min", type=int, default=None)
     ap.add_argument("--merge", action="store_true")
     ap.add_argument("--fastmem", action="store_true")  # RL-NX (Stage 11)
+    ap.add_argument("--lc", action="store_true")  # RL-NX (Stage 12)
     a = ap.parse_args()
+    if a.fastmem and a.lc:
+        sys.exit("vm_census: --fastmem or --lc, not both")
+    cols = (3, 4) if a.fastmem else (5, 6) if a.lc else (1, 2)
     if a.out is None:
-        a.out = "config/GSWE64/fmchecked.txt" if a.fastmem else "config/GSWE64/vmsites.txt"
+        a.out = "config/GSWE64/fmchecked.txt" if a.fastmem else "config/GSWE64/lcsites.txt" if a.lc else "config/GSWE64/vmsites.txt"
     if a.min is None:
         a.min = 1 if a.fastmem else 2000
 
     elf_anchor = nm_addr(a.elf, "rl_nx_prof_anchor")
     addrs = {}  # .elf address -> [reads, writes]
     for path in a.census:
-        anchor, hits = read_census(path, a.fastmem)
+        anchor, hits = read_census(path, cols)
         for ra, rd, wr in hits:
             e = ra - anchor + elf_anchor - 4  # the call instruction, not the one after it
             v = addrs.setdefault(e, [0, 0])
@@ -154,7 +159,11 @@ def main():
                 keep.setdefault(key, [int(nums[0]), int(nums[1])] if len(nums) >= 2 else [0, 0])
     kept = sum(v[0] + v[1] for v in keep.values())
     with open(a.out, "w", newline="\n") as f:
-        if a.fastmem:  # RL-NX (Stage 11)
+        if a.lc:  # RL-NX (Stage 12)
+            f.write("# RL-NX (Stage 12): guest memory accesses r2recomp emits with the inline locked-cache forms (ctx.h rd32L ...).\n")
+            f.write("# Written by switch/tools/vm_census.py --lc from a VM census (- menu VM CENSUS).\n")
+            f.write("# <pc> <locked-cache reads> <locked-cache writes>: one instruction; F <entry> ...: every access of that function\n")
+        elif a.fastmem:  # RL-NX (Stage 11)
             f.write("# RL-NX (Stage 11): guest memory accesses r2recomp R2RECOMP_FASTMEM=1 keeps tested (they reach memory that is\n")
             f.write("# not plain RAM: locked cache, uncached view, IO, gather pipe). Written by switch/tools/vm_census.py --fastmem from\n")
             f.write("# a census (- menu VM CENSUS) or a fastmem build's logs/fmcensus.txt.\n")

@@ -150,14 +150,16 @@ bool g_vmCensus RT_HIDDEN = false;
 namespace {
 // RL-NX (Stage 11): + ord/owr, the site's other slow accesses (uncached view, IO, the gather pipe through a plain store,
 // anything not VM or the locked cache): the sites a fastmem build must keep tested. vm_census.py reads the first three columns only.
+// RL-NX (Stage 12): + lrd/lwr, the site's locked-cache accesses (vm_census.py --lc: config/<game>/lcsites.txt, ctx.h's L forms).
 struct CensusSlot {
     uintptr_t ra;
-    u32 rd, wr, ord, owr;
+    u32 rd, wr, ord, owr, lrd, lwr;
 };
 constexpr u32 kCensusSlots = 1u << 18;  // (Rebel Strike filled 1 << 15 in its menus: most of a mission's hits were lost)
 CensusSlot* s_census = nullptr;
 u32 s_censusUsed = 0, s_censusLost = 0;
-[[gnu::noinline]] void censusHit(uintptr_t ra, bool write, bool vm = true) {  // RL-NX (Stage 11): vm
+enum CensusKind { kCensusVm, kCensusOther, kCensusLc };  // RL-NX (Stage 11): vm / other; Stage 12: lc
+[[gnu::noinline]] void censusHit(uintptr_t ra, bool write, CensusKind kind = kCensusVm) {
     if (!s_census) return;
     u32 h = u32((ra >> 2) * 0x9E3779B1u) & (kCensusSlots - 1);
     for (u32 probe = 0; probe < 32; probe++, h = (h + 1) & (kCensusSlots - 1)) {
@@ -168,8 +170,9 @@ u32 s_censusUsed = 0, s_censusLost = 0;
                 e.ra = ra;
                 s_censusUsed++;
             }
-            if (vm) (write ? e.wr : e.rd)++;
-            else (write ? e.owr : e.ord)++;  // RL-NX (Stage 11)
+            if (kind == kCensusVm) (write ? e.wr : e.rd)++;
+            else if (kind == kCensusOther) (write ? e.owr : e.ord)++;  // RL-NX (Stage 11)
+            else (write ? e.lwr : e.lrd)++;  // RL-NX (Stage 12)
             return;
         }
     }
@@ -185,7 +188,13 @@ u32 s_censusUsed = 0, s_censusLost = 0;
 #define RT_CENSUS_ANY(w, a)                                                                              \
     do {                                                                                                 \
         if (g_vmCensus) [[unlikely]]                                                                     \
-            censusHit(reinterpret_cast<uintptr_t>(__builtin_return_address(0)), (w), (a) - kVmStart < kVmLen); \
+            censusHit(reinterpret_cast<uintptr_t>(__builtin_return_address(0)), (w), (a) - kVmStart < kVmLen ? kCensusVm : kCensusOther); \
+    } while (0)
+// RL-NX (Stage 12): a locked-cache access (FASTMEM's F forms reach the mapped cache directly, so it is not "other")
+#define RT_CENSUS_LC(w)                                                                           \
+    do {                                                                                          \
+        if (g_vmCensus) [[unlikely]]                                                              \
+            censusHit(reinterpret_cast<uintptr_t>(__builtin_return_address(0)), (w), kCensusLc);  \
     } while (0)
 
 void vmCensusSet(bool on) {
@@ -423,12 +432,12 @@ void vmCensusFrame() {
     frames = 0;
     FILE* f = fopen(RL_NX_SD_ROOT "/logs/vmcensus.txt", "w");
     if (!f) return;
-    fprintf(f, "# RL-NX VM census: return address, VM reads, VM writes, other slow reads, other slow writes (cumulative since VM CENSUS went on)\n");  // RL-NX (Stage 11): + other
+    fprintf(f, "# RL-NX VM census: return address, VM reads, VM writes, other slow reads, other slow writes, locked-cache reads, locked-cache writes (cumulative since VM CENSUS went on)\n");  // RL-NX (Stage 11): + other; Stage 12: + locked cache
     fprintf(f, "anchor %llx\nlost %u\n", (unsigned long long)reinterpret_cast<uintptr_t>(&rl_nx_prof_anchor), s_censusLost);
     for (u32 i = 0; i < kCensusSlots; i++)
         if (s_census[i].ra)
-            fprintf(f, "%llx %u %u %u %u\n", (unsigned long long)s_census[i].ra, s_census[i].rd, s_census[i].wr, s_census[i].ord,
-                    s_census[i].owr);  // RL-NX (Stage 11)
+            fprintf(f, "%llx %u %u %u %u %u %u\n", (unsigned long long)s_census[i].ra, s_census[i].rd, s_census[i].wr, s_census[i].ord,
+                    s_census[i].owr, s_census[i].lrd, s_census[i].lwr);  // RL-NX (Stage 11); Stage 12: + lrd lwr
     fclose(f);
     logf("census", "VM census: %u sites written to logs/vmcensus.txt (%u hits lost)", s_censusUsed, s_censusLost);
 }
@@ -448,7 +457,8 @@ RT_SLOWCC u32 rdSlow(u32 a, int n) {
         RT_CENSUS_ANY(false, a);  // RL-NX (Stage 11)
         return rdBytes(g_ram + (a - kUncachedBase), n);
     } else if (a - kLockedCacheBase < kLockedCacheLen) {
-        rl_pm.lcRd++;  // RL-NX (Stage 11): not in the census - FASTMEM maps the locked cache, so F forms reach it directly
+        rl_pm.lcRd++;  // RL-NX (Stage 11): not "other" - FASTMEM maps the locked cache, so F forms reach it directly
+        RT_CENSUS_LC(false);  // RL-NX (Stage 12): its own columns (lcsites.txt)
         return rdBytes(s_lockedCache + (a & (kLockedCacheLen - 1)), n);
     }
     RT_CENSUS_ANY(false, a);  // RL-NX (Stage 11): IO, a VM page miss, the rest
@@ -469,7 +479,8 @@ RT_SLOWCC void wrSlow(u32 a, u32 v, int n) {
         RT_CENSUS_ANY(true, a);  // RL-NX (Stage 11)
         return wrBytes(g_ram + (a - kUncachedBase), v, n);
     } else if (a - kLockedCacheBase < kLockedCacheLen) {
-        rl_pm.lcWr++;  // RL-NX (Stage 11): not in the census (see rdSlow)
+        rl_pm.lcWr++;  // RL-NX (Stage 11): not "other" (see rdSlow)
+        RT_CENSUS_LC(true);  // RL-NX (Stage 12)
         return wrBytes(s_lockedCache + (a & (kLockedCacheLen - 1)), v, n);
     } else if ((a & 0xFFFFFFF8u) == 0xCC008000u) {
         RT_CENSUS_ANY(true, a);  // RL-NX (Stage 11): the gather pipe through a plain store

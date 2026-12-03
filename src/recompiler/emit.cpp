@@ -272,6 +272,18 @@ bool g_stackFast = true;
 // gather buffer. R2RECOMP_PIPEFAST=0 keeps the plain forms.
 bool g_pipeFast = true;
 bool g_fnPipe = false;
+// RL-NX (Stage 12): the functions given the P forms, filled once by Emitter::write: those that load 0xCC01 with lis, and
+// every function they reach by a branch without link or a fallthrough (Emitter::pipeFns). Rebel Strike's vertex
+// routines (0x8003F000-0x80040FFF) are hand-written asm split into several entries, and the pieces after the first keep
+// the pipe address in a register (f_8003FC18 and f_80040030 store through r18 / r17, set in an earlier piece): their
+// stores went through wrSlow, ~1.1 ms a game frame with the V-over-P case below (on-console profile, 2026-12-02).
+std::set<uint32_t> g_pipeFns;
+// RL-NX (Stage 12): set while an instruction listed in lcsites.txt is emitted: its non-stack accessors take the L forms
+// (ctx.h: the locked-cache test inline, then the V form). R2RECOMP_LCSITES=0 keeps the forms they had; a FASTMEM build
+// does not use them (its F forms reach the mapped locked cache).
+bool g_lcInline = true;
+bool g_lcSite = false;
+unsigned long long g_lcSiteCount = 0;  // statistics: instructions given the L forms
 // RL-NX (Stage 9): set while an instruction listed in vmsites.txt is emitted: its non-stack accessors take the V forms
 // (ctx.h: the VM TLB test inline). R2RECOMP_VMSITES=0 keeps the ordinary forms.
 bool g_vmInline = true;
@@ -305,9 +317,14 @@ std::string withBase(const std::string& s) {
                     const bool stk = g_stackFast && (s.compare(r, 3, "r1,") == 0 || s.compare(r, 3, "r1)") == 0 ||
                                                      s.compare(r, 6, "(r1 + ") == 0);
                     o.append(a);
+                    const bool pipeW = g_fnPipe && a[0] == 'w' && L <= 4 && a[2] != '6';  // wr8/wr16/wr32
                     if (stk) o += 'S';  // RL-NX (Stage 3)
+                    // RL-NX (Stage 12): a census site in a pipe function: the pipe test, then the V form. V used to win
+                    // and the pipe stores of f_8003FA74, f_800405A4, f_7F63A094 and f_7F371DE0 went through wrSlow.
+                    else if (pipeW && (g_vmSite || g_lcSite)) o += "VP";
+                    else if (g_lcSite && L <= 4) o += 'L';  // RL-NX (Stage 12): rd8-rd64 / wr8-wr64 at a locked-cache site
                     else if (g_vmSite && L <= 4) o += 'V';  // RL-NX (Stage 9): rd8-rd64 / wr8-wr64 at a census site
-                    else if (g_fnPipe && a[0] == 'w' && L <= 4 && a[2] != '6') o += 'P';  // RL-NX (Stage 4): wr8/wr16/wr32
+                    else if (pipeW) o += 'P';  // RL-NX (Stage 4)
                     else if (g_fastmem && !g_fmChecked) o += 'F', g_fmCount++;  // RL-NX (Stage 11): FASTMEM
                     o.append("(M, ");
                     i += L + 1;
@@ -405,6 +422,7 @@ u32 hex8(const std::string& t, size_t k) { return u32(std::strtoul(t.substr(k, 8
 void scanCalls(const std::string& b, Summary& out) {
     static const char* kSkip[] = {"addCarry", "addeCarry", "addOv", "sraw", "srawi", "fctiw", "psqLd", "psqSt", "psqLdF", "psqStF",
                                   "psqLdV", "psqStV", "psqLdFV", "psqStFV",  /* RL-NX (Stage 9) */
+                                  "psqLdL", "psqStL", "psqLdFL", "psqStFL",  /* RL-NX (Stage 12) */
                                   "fcmpv", "fcmpvF", "mfspr", "mtspr", "mftb", "mfsr", "mtsr", "dcbi", "icbi", "dcbz",
                                   "dcbzl", "tlbie", "traceEnter", "illegal", "oracleProbe", "lswi", "stswi"};
     for (size_t k = b.find("(c"); k != std::string::npos; k = b.find("(c", k + 2)) {
@@ -579,6 +597,47 @@ std::string eaX(u32 w) {
 }  // namespace
 
 std::string Emitter::fn(u32 a) const { return fmt("f_%08X", a); }
+
+// RL-NX (Stage 12): g_pipeFns. A function that loads 0xCC01 with lis (addis rD, 0, 0xCC01: the SDK's GXWGFifo base) writes
+// the pipe; so does every function it continues into with a branch without link (b, bc) or a fallthrough
+// (Function::tailEntries), closed transitively: those pieces carry the base in a register. A call (bl) does not
+// propagate. A P form is exact for any address (it tests for 0xCC008000-07 first), so a function taken in by mistake
+// only pays that compare on its stores.
+void Emitter::pipeFns(const std::vector<const Function*>& list) const {
+    g_pipeFns.clear();
+    std::map<u32, std::vector<u32>> next;
+    std::vector<u32> work;
+    for (const Function* f : list) {
+        auto& out = next[f->entry];
+        for (const u32 pc : f->insns) {
+            const u32 w = img_.word(pc);
+            if ((w >> 26) == 15 && ((w >> 16) & 31) == 0 && (w & 0xFFFF) == 0xCC01 && g_pipeFns.insert(f->entry).second)
+                work.push_back(f->entry);
+            if (f->tailEntries.count(pc)) out.push_back(pc + 4);  // a fallthrough (after a bc too) into another entry
+            u32 t = 0;
+            if ((w >> 26) == 18 && !(w & 1)) {  // b / ba
+                s32 li = s32(w & 0x03FFFFFC);
+                if (li & 0x02000000) li -= 0x04000000;
+                t = (w & 2) ? u32(li) : pc + u32(li);
+            } else if ((w >> 26) == 16 && !(w & 1)) {  // bc / bca
+                s32 bd = s32(w & 0xFFFC);
+                if (bd & 0x8000) bd -= 0x10000;
+                t = (w & 2) ? u32(bd) : pc + u32(bd);
+            } else {
+                continue;
+            }
+            if (an_.funcs.count(t) && !std::binary_search(f->insns.begin(), f->insns.end(), t)) out.push_back(t);
+        }
+    }
+    const size_t lis = g_pipeFns.size();
+    while (!work.empty()) {
+        const u32 e = work.back();
+        work.pop_back();
+        for (const u32 t : next[e])
+            if (g_pipeFns.insert(t).second) work.push_back(t);
+    }
+    fprintf(stderr, "r2recomp: gather pipe: %zu functions load 0xCC01, %zu more continue one of them\n", lis, g_pipeFns.size() - lis);
+}
 
 std::string Emitter::callTo(u32 t, u32 pc, bool needJb) const {
     if (!an_.funcs.count(t)) return fmt("dispatch(c, %s);", hex(t).c_str());
@@ -1290,7 +1349,7 @@ unsigned sdaRewrite(std::string& body, u32 base) {
     const std::string r = fmt("r%u", base);
     const std::string args[3] = {"(M, (" + r + " + ", "(M, " + r + ",", "(M, " + r + ")"};
     for (const char* nm : kNames)
-        for (const char* suf : {"", "V", "P", "F"}) {  // RL-NX (Stage 11): + F (FASTMEM)
+        for (const char* suf : {"", "V", "P", "F", "VP", "L"}) {  // RL-NX (Stage 11): + F (FASTMEM); Stage 12: + VP, L
             const std::string from = std::string(nm) + suf;
             for (const std::string& a : args) {
                 const std::string pat = from + a;
@@ -1728,16 +1787,8 @@ void solveReads() {
 
 void Emitter::function(const Function& f, std::string& o, const std::string& name) const {
     typeFprs(img_, f);  // RL-NX (9.58): float FPRs, prologue saves, epilogue restores
-    // RL-NX (Stage 4): does this function load the gather pipe's base (addis rD, 0, 0xCC01)?
-    g_fnPipe = false;
-    if (g_pipeFast)
-        for (const u32 pc : f.insns) {
-            const u32 w = img_.word(pc);
-            if ((w >> 26) == 15 && ((w >> 16) & 31) == 0 && (w & 0xFFFF) == 0xCC01) {
-                g_fnPipe = true;
-                break;
-            }
-        }
+    // RL-NX (Stage 4): does this function write the gather pipe? (Stage 12: g_pipeFns, see pipeFns)
+    g_fnPipe = g_pipeFast && g_pipeFns.count(f.entry);
     // RL-NX (Stage 11): FASTMEM - does this function build an IO, uncached or EFB address (addis rD, 0, imm)?
     g_fnIo = false;
     if (g_fastmem)
@@ -1768,16 +1819,18 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
         }
         body += fmt("    // %08X: %08X\n", pc, w);
         g_vmSite = g_vmInline && (cfg_.vmSites.count(pc) || (g_vmFns && cfg_.vmFns.count(f.entry)));  // RL-NX (Stage 9); VMFNS: audit 2026-11-27
+        g_lcSite = g_lcInline && !g_fastmem && (cfg_.lcSites.count(pc) || cfg_.lcFns.count(f.entry));  // RL-NX (Stage 12)
         // RL-NX (Stage 11): only the game's paged modules (0x7E000000-0x7FFFFFFF) take F forms; the DOL holds the SDK, whose
         // GX/OS code reaches the CP/PE/PI registers through pointers kept in globals (__cpReg ...), which no lis shows
         g_fmChecked = g_fnIo || cfg_.fmSites.count(pc) || cfg_.fmFns.count(f.entry) || f.entry - 0x7E000000u >= 0x02000000u;
         const size_t insnAt = body.size();
         if (!insn(f, pc, w, body, usesJb)) body += fmt("    illegal(c, %s, %s);\n", hex(pc).c_str(), hex(w).c_str());
-        if (g_vmSite) {  // RL-NX (Stage 9): the paired-single forms are not accessor names withBase sees
-            g_vmSiteCount++;
-            g_vmSite = false;
+        if (g_vmSite || g_lcSite) {  // RL-NX (Stage 9): the paired-single forms are not accessor names withBase sees
+            const char* suf = g_lcSite ? "L(" : "V(";  // RL-NX (Stage 12): the L forms fall back to the V forms
+            (g_lcSite ? g_lcSiteCount : g_vmSiteCount)++;
+            g_vmSite = g_lcSite = false;
             for (const char* q : {"psqLdF(", "psqStF(", "psqLd(", "psqSt("}) {
-                const std::string from = q, to = from.substr(0, from.size() - 1) + "V(";
+                const std::string from = q, to = from.substr(0, from.size() - 1) + suf;
                 for (size_t k = body.find(from, insnAt); k != std::string::npos; k = body.find(from, k + to.size()))
                     body.replace(k, from.size(), to);
             }
@@ -2045,6 +2098,8 @@ bool Emitter::write(const std::string& outDir, int files) {
         g_vmFns = !(vf && *vf == '0');
         const char* pp = getenv("R2RECOMP_PIPEFAST");  // RL-NX (Stage 4)
         g_pipeFast = !(pp && *pp == '0');
+        const char* lc = getenv("R2RECOMP_LCSITES");  // RL-NX (Stage 12)
+        g_lcInline = !(lc && *lc == '0');
         const char* pf = getenv("R2RECOMP_PSFLOAT");  // RL-NX (Stage 2)
         g_psFloat = !(pf && *pf == '0');
         const char* fm = getenv("R2RECOMP_FASTMEM");  // RL-NX (Stage 11): off unless =1
@@ -2063,6 +2118,7 @@ bool Emitter::write(const std::string& outDir, int files) {
     for (u32 n = 3; n <= 10; n++) g_abiArgs.set(n);
     for (u32 n = 1; n <= 8; n++) g_abiArgs.set(32 + n), g_abiArgs.set(64 + n);
     g_abiArgs.set(96 + 1);
+    if (g_pipeFast) pipeFns(list);  // RL-NX (Stage 12)
     if (g_summOn) {
         g_summPass = true;
         std::string scratch;
@@ -2198,6 +2254,9 @@ bool Emitter::write(const std::string& outDir, int files) {
         }
     }
     if (!flush()) return false;
+    if (g_lcInline && !g_fastmem)  // RL-NX (Stage 12)
+        fprintf(stderr, "r2recomp: locked-cache sites: %zu instructions + %zu functions listed, %llu instructions given the L forms (both passes)\n",
+                cfg_.lcSites.size(), cfg_.lcFns.size(), g_lcSiteCount);
     if (g_vmInline)  // RL-NX (Stage 9)
         fprintf(stderr, "r2recomp: VM sites: %zu instructions + %zu functions listed, %llu instructions given the V forms (both passes)\n", cfg_.vmSites.size(), cfg_.vmFns.size(), g_vmSiteCount);
     if (g_floatOn && g_locals)  // RL-NX (9.58)

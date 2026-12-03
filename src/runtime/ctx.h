@@ -893,9 +893,20 @@ inline u8* vmHitW(u32 a, u32 n) {
     }
     return nullptr;
 }
+// RL-NX (Stage 12): the locked cache (0xE0000000, 16 KiB), for the L forms below: n bytes inside it
+inline const u8* lcHitR(u32 a, u32 n) {
+    const u32 o = a - kLockedCacheBase;
+    return o <= kLockedCacheLen - n ? g_lockedCache + o : nullptr;
+}
+inline u8* lcHitW(u32 a, u32 n) {
+    const u32 o = a - kLockedCacheBase;
+    return o <= kLockedCacheLen - n && !RT_WATCH_HIT(a, n) ? g_lockedCache + o : nullptr;
+}
 #else
 inline const u8* vmHitR(u32, u32) { return nullptr; }
 inline u8* vmHitW(u32, u32) { return nullptr; }
+inline const u8* lcHitR(u32, u32) { return nullptr; }
+inline u8* lcHitW(u32, u32) { return nullptr; }
 #endif
 inline u32 rd8V(u8* M, u32 a) {
     if (const u8* p = vmHitR(a, 1)) return *p;
@@ -978,6 +989,125 @@ inline void wr64V(u8* M, u32 a, u64 v) {
             return;
         }
     psqStF(c, M, addr, w, gqr, f0, f1);
+}
+
+// --- RL-NX (Stage 12): pipe stores at census sites, locked-cache sites ---------------------------------------------
+// VP: a store of a pipe function (emit.cpp g_pipeFns) at a VM or locked-cache site: the pipe test of the P form, then
+// the V form. The census lists whole functions, and the vertex routines that write the pipe also read VM data, so V
+// used to win and every pipe store of f_8003FA74, f_800405A4, f_7F63A094 and f_7F371DE0 went through wrSlow.
+inline void wr8VP(u8* M, u32 a, u32 v) {
+    u8* d = g_gpCur;
+    if ((a & 0xFFFFFFF8u) == 0xCC008000u && d < g_gpLimitP) {  // as wr8P
+        *d = u8(v);
+        g_gpCur = d + 1;
+        if (d + 1 >= g_gpLimitP) gxGatherBurst();
+        return;
+    }
+    wr8V(M, a, v);
+}
+inline void wr16VP(u8* M, u32 a, u32 v) {
+    u8* d = g_gpCur;
+    if ((a & 0xFFFFFFF8u) == 0xCC008000u && d < g_gpLimitP) {  // as wr16P
+        const u16 s = __builtin_bswap16(u16(v));
+        memcpy(d, &s, 2);
+        g_gpCur = d + 2;
+        if (d + 2 >= g_gpLimitP) gxGatherBurst();
+        return;
+    }
+    wr16V(M, a, v);
+}
+inline void wr32VP(u8* M, u32 a, u32 v) {
+    u8* d = g_gpCur;
+    if ((a & 0xFFFFFFF8u) == 0xCC008000u && d < g_gpLimitP) {  // as wr32P
+        st32be(d, v);
+        g_gpCur = d + 4;
+        if (d + 4 >= g_gpLimitP) gxGatherBurst();
+        return;
+    }
+    wr32V(M, a, v);
+}
+// L: the accesses listed in config/<game>/lcsites.txt (switch/tools/vm_census.py --lc, from the census's locked-cache
+// columns): the locked-cache test inline, then the V form. Without it each one is a call to rdSlow/wrSlow (Rebel
+// Strike in flight: ~57k reads and ~65k writes a frame, 2026-12-02). An access that straddles the cache's end takes the
+// V form and rdSlow/wrSlow, as before. Listed sites only, for the reason the V forms are (9.53: +78 % .text).
+inline u32 rd8L(u8* M, u32 a) {
+    if (const u8* p = lcHitR(a, 1)) return *p;
+    return rd8V(M, a);
+}
+inline u32 rd16L(u8* M, u32 a) {
+    if (const u8* p = lcHitR(a, 2)) {
+        u16 v;
+        memcpy(&v, p, 2);
+        return __builtin_bswap16(v);
+    }
+    return rd16V(M, a);
+}
+inline u32 rd32L(u8* M, u32 a) {
+    if (const u8* p = lcHitR(a, 4)) return ld32be(p);
+    return rd32V(M, a);
+}
+inline u64 rd64L(u8* M, u32 a) {
+    if (const u8* p = lcHitR(a, 8)) return (u64(ld32be(p)) << 32) | ld32be(p + 4);
+    return rd64V(M, a);
+}
+inline void wr8L(u8* M, u32 a, u32 v) {
+    if (u8* p = lcHitW(a, 1)) {
+        *p = u8(v);
+        return;
+    }
+    wr8V(M, a, v);
+}
+inline void wr16L(u8* M, u32 a, u32 v) {
+    if (u8* p = lcHitW(a, 2)) {
+        const u16 s = __builtin_bswap16(u16(v));
+        memcpy(p, &s, 2);
+        return;
+    }
+    wr16V(M, a, v);
+}
+inline void wr32L(u8* M, u32 a, u32 v) {
+    if (u8* p = lcHitW(a, 4)) {
+        st32be(p, v);
+        return;
+    }
+    wr32V(M, a, v);
+}
+inline void wr64L(u8* M, u32 a, u64 v) {
+    if (u8* p = lcHitW(a, 8)) {
+        st32be(p, u32(v >> 32));
+        st32be(p + 4, u32(v));
+        return;
+    }
+    wr64V(M, a, v);
+}
+// the float-GQR pair inline; the quantized types already find the locked cache in psqLoadQv/psqStoreQv (cpu.cpp)
+[[clang::always_inline]] inline PsPair psqLdL(Ctx& c, u8* M, u32 addr, bool w, u32 gqr) {
+    if (((gqr >> 16) & 7) < 4)
+        if (const u8* q = lcHitR(addr, 8)) return {s2d(ld32be(q)), w ? 1.0 : s2d(ld32be(q + 4))};
+    return psqLdV(c, M, addr, w, gqr);
+}
+[[clang::always_inline]] inline void psqStL(Ctx& c, u8* M, u32 addr, bool w, u32 gqr, double f0, double f1) {
+    if ((gqr & 7) < 4)
+        if (u8* q = lcHitW(addr, 8)) {
+            st32be(q, d2s(f0));
+            if (!w) st32be(q + 4, d2s(f1));
+            return;
+        }
+    psqStV(c, M, addr, w, gqr, f0, f1);
+}
+[[clang::always_inline]] inline PsPairF psqLdFL(Ctx& c, u8* M, u32 addr, bool w, u32 gqr) {
+    if (((gqr >> 16) & 7) < 4)
+        if (const u8* q = lcHitR(addr, 8)) return {bflt(ld32be(q)), w ? 1.0f : bflt(ld32be(q + 4))};
+    return psqLdFV(c, M, addr, w, gqr);
+}
+[[clang::always_inline]] inline void psqStFL(Ctx& c, u8* M, u32 addr, bool w, u32 gqr, float f0, float f1) {
+    if ((gqr & 7) < 4)
+        if (u8* q = lcHitW(addr, 8)) {
+            st32be(q, fbits(f0));
+            if (!w) st32be(q + 4, fbits(f1));
+            return;
+        }
+    psqStFV(c, M, addr, w, gqr, f0, f1);
 }
 
 // --- system ---------------------------------------------------------------------------

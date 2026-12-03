@@ -73,6 +73,13 @@ bool Config::load(const std::string& dir) {
             else if (!l.empty()) fmSites.insert(uint32_t(std::stoul(l[0], nullptr, 16)));
     }
     lines.clear();
+    // RL-NX (Stage 12): the census's locked-cache sites (switch/tools/vm_census.py --lc), same format as vmsites.txt
+    if (readLines(dir + "/lcsites.txt", lines)) {
+        for (auto& l : lines)
+            if (l.size() >= 2 && l[0] == "F") lcFns.insert(uint32_t(std::stoul(l[1], nullptr, 16)));
+            else if (!l.empty()) lcSites.insert(uint32_t(std::stoul(l[0], nullptr, 16)));
+    }
+    lines.clear();
     if (readLines(dir + "/hooks.txt", lines)) {
         for (auto& l : lines) {
             if (l.size() < 2) continue;

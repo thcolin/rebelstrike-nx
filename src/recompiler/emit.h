@@ -1,6 +1,7 @@
 #pragma once
 #include <set>
 #include <string>
+#include <vector>
 
 #include "analysis.h"
 
@@ -13,6 +14,7 @@ private:
     using u32 = uint32_t;
     std::string fn(u32 a) const;
     std::string callTo(u32 t, u32 pc, bool needJb) const;
+    void pipeFns(const std::vector<const Function*>& list) const;  // RL-NX (Stage 12): fills g_pipeFns
     void function(const Function& f, std::string& o, const std::string& name) const;
     bool insn(const Function& f, u32 pc, u32 w, std::string& o, bool& usesJb) const;
     bool op31(u32 pc, u32 w, std::string& o) const;
