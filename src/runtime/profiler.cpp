@@ -384,6 +384,10 @@ void diagStart() {
 
 u64 diagLastPresentTb() { return s_lastPresent.load(std::memory_order_relaxed); }
 
+// A freeze capture asked for by the caller: on the Switch, a game that waits for good can still present the
+// same picture every retrace, so the watchdog above never sees the frames stop (host_switch.cpp, guest quiet).
+void diagFreezeCapture(const char* why) { writeFreezeCapture(why, 0.0); }
+
 void diagFramePresented(u32 draws, u64 presentTb) {
     const u64 now = tbHostNow();
     s_lastPresent.store(now, std::memory_order_relaxed);

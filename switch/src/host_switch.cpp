@@ -380,6 +380,7 @@ void viFrameHook() {
         } else if (s_quietChecks > 2 && s_stallDumps < 6 && (s_quietChecks - 2) % 15 == 0) {
             logf("stall", "guest still quiet: %u s, no Aurora draws (frame %u)", s_quietChecks * 2, s_frames);
             rlProfDumpNow("still stalled");
+            if (s_stallDumps == 1) diagFreezeCapture("guest quiet");  // once: what the guest waits for
             ++s_stallDumps;
         }
     }
