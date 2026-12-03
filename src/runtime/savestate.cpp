@@ -89,6 +89,7 @@ void rootSave() {
     Writer& w = s_writer;
     w.buf.clear();
     w.buf.reserve(48u << 20);
+    dspSettle(true);  // RL-NX: no MusyX list half mixed into the memory saved (its reply goes into the snapshot)
     s_savedTb = tbNow();
     memSaveState(w);
     threadsSaveState(w);
@@ -109,6 +110,7 @@ void rootLoad() {
     r.p = s_loadPayload.data();
     r.end = r.p + s_loadPayload.size();
     r.tbDelta = s64(tbNow() - s_loadSavedTb);
+    dspSettle(false);  // RL-NX: the DSP thread done with the memory about to be replaced (its reply belongs to the old run)
     memLoadState(r);
     threadsLoadState(r);
     cpuLoadState(r);

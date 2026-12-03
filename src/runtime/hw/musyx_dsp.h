@@ -8,7 +8,11 @@ namespace rt {
 
 // A CPU->DSP mail while the ucode runs. Returns true with the DSP's answer in `reply` when a
 // command list was processed (the caller posts it with a DSP interrupt).
+// RL-NX: on the DSP thread (R2_DSP_THREAD, default on) a list's reply is not given here: the thread schedules EV_DSP
+// when it is done, and the handler posts what musyxDspTakeReply hands over.
 bool musyxDspMail(u32 mail, u32& reply);
+bool musyxDspTakeReply(u32& reply);  // RL-NX: the DSP thread finished a list (false: nothing to post)
+void musyxDspWait();                 // RL-NX: until the DSP thread has finished the list it has (save states, reset)
 bool musyxFastOn();  // RL-NX (audit 2026-11-27): DSP FAST (bit-exact resampler with the voice in locals)
 void musyxSetFast(bool on);
 std::string musyxDspStats();  // lists and voice frames since the last call
@@ -20,6 +24,7 @@ const s16* musyxDiscreteBlock(const u8* stereo, u32 frames);
 
 u8* aramBase();  // hw.cpp: the 16 MiB of ARAM
 void aiTraceEvent(char kind, u32 v);  // hw.cpp: R2_AI_LOG's audio event trail
+bool aiTraceOn();                     // hw.cpp: R2_AI_LOG is on
 
 namespace audio {
 void shutdown();  // RL-NX (2026-11-27): Switch relaunch (audio_switch.cpp)

@@ -289,6 +289,9 @@ static bool idleSkip(u64 now) {
     // RL-NX: a disc read the host is still doing (hw.cpp onDi): the wait is real, as it was when the game thread
     // read at onDi. Skipping it would move the guest's clock ahead of the disc.
     if (diWaitingForHost()) return false;
+    // RL-NX: nor while the DSP thread mixes: the next event is no reply of its, and a jump to the AI boundary would find
+    // MusyX still waiting for the DSP (onAi then holds the boundary back, then gives up and a frame's mix is lost).
+    if (musyxDspBusy()) return false;
     // Skipping a cinematic other than a movie (hle_game_glre64.cpp): nothing is shown, so every
     // wait jumps to the next event. A cutscene runs to its end by the clock - its streamed speech and music - so
     // the faster retraces alone left the game thread idle half the time: 35 s for one of Sam's.

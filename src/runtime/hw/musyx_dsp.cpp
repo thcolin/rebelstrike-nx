@@ -14,17 +14,28 @@
 // per-sample volume envelope and mix ramps, per-subframe parameter updates and depop values.
 #include "musyx_dsp.h"
 
+#include <pthread.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
 #include "../perfmon.h"  // RL-NX: PERF LOG DSP timer
 #include "../runtime.h"
 
+#ifdef __SWITCH__
+extern "C" void rlnxDspThreadStarted(void);  // RL-NX: switch/src/perf_switch.cpp (core, priority, PERF LOG list)
+#endif
+
 namespace rt {
+
+extern bool g_watch;  // cpu.cpp: R2_WATCH (watchHost names the guest function running: the game thread's)
 
 namespace {
 
@@ -125,6 +136,7 @@ struct DiscreteBlock {
 };
 DiscreteBlock s_blocks[8];
 int s_blockNext = 0;
+std::mutex s_blocksMx;  // RL-NX: OUTPUT writes them on the DSP thread, the AI DMA's audio::push reads them
 
 u8* aram() { return aramBase(); }
 constexpr u32 kAramMask = 0x00FFFFFF;
@@ -699,6 +711,7 @@ void writeLRS(u32 addr, s32 (*src)[kN]) {
 }
 
 void runList(u32 addr) {
+    RlPmScope pmTimer(RLPM_DSP);  // RL-NX: PERF LOG - HLE DSP time (the DSP thread's; the game thread's with R2_DSP_THREAD=0)
     s_lists++;
     if (voiceLogOn()) voiceLogFlush();
     s_listDpl2 = false;
@@ -890,6 +903,7 @@ void runList(u32 addr) {
                 for (int i = 0; i < kN; i++) put32(surr + i * 4, s_out[S][i]);
             const u32 lr = arg32(2);
             if (u8* d = mem(lr, kN * 4)) {
+                std::lock_guard blocksLk(s_blocksMx);
                 DiscreteBlock& blk = s_blocks[s_blockNext];
                 s_blockNext = (s_blockNext + 1) % 8;
                 blk.addr = lr;
@@ -969,10 +983,90 @@ void runList(u32 addr) {
 u32 s_pendingFirstSize = 0;
 bool s_expectList = false;
 
+// RL-NX: the DSP on its own thread (R2_DSP_THREAD, default on). On a GameCube the DSP runs beside the CPU: MusyX's
+// salStartDsp mails 0xBABE0000|size and the list, then the CPU goes on (its synth, its aux effects) while the DSP mixes,
+// and the DSP's 0xDCD10001 reply raises the DSP interrupt, whose handler (dspResumeCallback) marks the DSP done. MusyX
+// builds no list and writes no parameter block until then (salCallback runs the next frame only when salDspIsDone, and
+// sets salLogicIsWaiting otherwise), and its aux effects work on the third of three buffers, (salAuxFrame + 2) % 3, the
+// two others being the DSP's. So the list runs on this thread and the reply waits for it: the worker schedules EV_DSP
+// (thread-safe, as the Switch's disc worker does for EV_DI), and hw.cpp's handler posts the mail and the interrupt on
+// the game thread at its next safepoint, as Dolphin's DSP emulators raise theirs (DSP.cpp GenerateDSPInterruptFromDSPEmu:
+// CoreTiming::ScheduleEvent(..., FromThread::ANY)). What the CPU reads meanwhile (a stream voice's current address, its
+// loop counter) races the same way on the hardware: this frame's value or the last.
+// R2_DSP_THREAD=0, R2_DETERMINISTIC, R2_ORACLE (probes swap guest memory) and R2_WATCH / R2_AI_LOG (they log in the game
+// thread's context): the list runs on the game thread when it is mailed and the reply comes at once, as before.
+std::mutex s_jobMx;
+std::condition_variable s_jobCv;
+u32 s_jobAddr = 0;
+bool s_jobQueued = false;               // handed over, not yet taken (under s_jobMx)
+bool s_jobBusy = false;                 // handed over and not finished (under s_jobMx)
+std::atomic<bool> s_replyReady{false};  // finished: EV_DSP's handler posts 0xDCD10001 (musyxDspTakeReply)
+int s_threadOn = -1;                    // -1: not decided yet (the first list)
+
+void* dspThreadMain(void*) {
+#ifdef __SWITCH__
+    rlnxDspThreadStarted();
+#endif
+    std::unique_lock lk(s_jobMx);
+    for (;;) {
+        s_jobCv.wait(lk, [] { return s_jobQueued; });
+        s_jobQueued = false;
+        const u32 addr = s_jobAddr;
+        lk.unlock();
+        runList(addr);
+        lk.lock();
+        s_jobBusy = false;
+        s_replyReady.store(true, std::memory_order_release);
+        s_jobCv.notify_all();       // (musyxDspWait)
+        schedule(EV_DSP, tbNow());  // (its mutex: what the list wrote is visible to the handler on the game thread)
+    }
+}
+
+bool dspThreadOn() {
+    if (s_threadOn >= 0) return s_threadOn;
+    const char* e = getenv("R2_DSP_THREAD");
+    const char* why = (e && *e == '0')       ? "R2_DSP_THREAD=0"
+                      : deterministicClock() ? "R2_DETERMINISTIC"
+                      : getenv("R2_ORACLE")  ? "R2_ORACLE"
+                      : g_watch              ? "R2_WATCH"
+                      : aiTraceOn()          ? "R2_AI_LOG"
+                                             : nullptr;
+    bool on = !why;
+    if (on) {
+        pthread_t t;
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setstacksize(&at, 256u << 10);  // (the voice log formats on the stack)
+        on = pthread_create(&t, &at, dspThreadMain, nullptr) == 0;
+        pthread_attr_destroy(&at);
+        if (on) pthread_detach(t);
+        else why = "the thread could not start";
+    }
+    s_threadOn = on;
+    logf("dsp", "MusyX lists: %s%s%s (R2_DSP_THREAD)", on ? "on the DSP thread" : "on the game thread", why ? ", " : "",
+         why ? why : "");
+    return on;
+}
+
 }  // namespace
 
+bool musyxDspBusy() {
+    std::lock_guard lk(s_jobMx);
+    return s_jobBusy;
+}
+
+void musyxDspWait() {
+    std::unique_lock lk(s_jobMx);
+    s_jobCv.wait(lk, [] { return !s_jobBusy; });
+}
+
+bool musyxDspTakeReply(u32& reply) {
+    if (!s_replyReady.exchange(false, std::memory_order_acquire)) return false;
+    reply = 0xDCD10001;
+    return true;
+}
+
 bool musyxDspMail(u32 mail, u32& reply) {
-    RlPmScope pmTimer(RLPM_DSP);  // RL-NX: PERF LOG - HLE DSP time on the game thread
     static bool init = false;
     if (!init) {
         init = true;
@@ -988,6 +1082,16 @@ bool musyxDspMail(u32 mail, u32& reply) {
     }
     if (s_expectList) {
         s_expectList = false;
+        if (dspThreadOn()) {
+            musyxDspWait();  // (MusyX mails a list only after the last one's reply: no wait in practice)
+            {
+                std::lock_guard lk(s_jobMx);
+                s_jobAddr = mail;
+                s_jobQueued = s_jobBusy = true;
+            }
+            s_jobCv.notify_all();
+            return false;  // the reply comes when the DSP thread is done (EV_DSP, hw.cpp)
+        }
         runList(mail);
         reply = 0xDCD10001;  // done with this frame: the task manager calls MusyX's resume callback
         return true;
@@ -1003,12 +1107,14 @@ bool musyxDspMail(u32 mail, u32& reply) {
 
 const s16* musyxDiscreteBlock(const u8* stereo, u32 frames) {
     if (frames != kN) return nullptr;
+    // (the block found is not rewritten before it is used: the DSP thread writes the block two ahead, in 8 slots)
+    std::lock_guard lk(s_blocksMx);
     for (const DiscreteBlock& b : s_blocks)
         if (b.addr && std::memcmp(b.stereo, stereo, sizeof b.stereo) == 0) return &b.ch[0][0];
     return nullptr;
 }
 
-// RL-NX (audit 2026-11-27): the - menu's DSP FAST row (this runs on the game thread, between DSP lists)
+// RL-NX (audit 2026-11-27): the - menu's DSP FAST row (read by the DSP thread at each voice)
 bool musyxFastOn() {
     if (!s_fastInit) {
         const char* f = getenv("R2_DSP_FAST");
@@ -1022,9 +1128,13 @@ void musyxSetFast(bool on) {
 }
 
 std::string musyxDspStats() {
+    // RL-NX: since the last call, without resetting s_lists (the rear bookkeeping counts lists; the DSP thread writes it)
+    static u64 lastLists = 0, lastVoices = 0;
+    const u64 lists = s_lists, voices = s_voices;
     char b[96];
-    snprintf(b, sizeof b, "%llu lists, %llu voice frames", (unsigned long long)s_lists, (unsigned long long)s_voices);
-    s_lists = s_voices = 0;
+    snprintf(b, sizeof b, "%llu lists, %llu voice frames", (unsigned long long)(lists - lastLists),
+             (unsigned long long)(voices - lastVoices));
+    lastLists = lists, lastVoices = voices;
     return b;
 }
 

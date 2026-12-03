@@ -106,6 +106,7 @@ void cpuSaveState(state::Writer& w);  // SPRs, time base offset, VM segment regi
 void cpuLoadState(state::Reader& r);
 void eventsSaveState(state::Writer& w);
 void eventsLoadState(state::Reader& r);
+void dspSettle(bool postReply);      // RL-NX (hw.cpp): the DSP thread done with guest memory, before a save or load
 void hwSaveState(state::Writer& w);  // devices and ARAM
 void hwLoadState(state::Reader& r);
 void gxFifoSaveState(state::Writer& w);

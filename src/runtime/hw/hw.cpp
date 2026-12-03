@@ -1079,6 +1079,12 @@ void dspPostMail(u32 m, bool irq) {
     }
 }
 
+// RL-NX: EV_DSP - the DSP thread finished a MusyX list (musyx_dsp.cpp): its reply and interrupt, on the game thread
+void onDspReply() {
+    u32 reply;
+    if (musyxDspTakeReply(reply)) dspPostMail(reply, true);
+}
+
 void dspMailFromCpu(u32 m) {
     if (static const bool dspLog = envFlag("R2_DSP_LOG"); dspLog) logf("dsp", "CPU->DSP mail %08X (state %d)", m, int(s_dspState));
     switch (s_dspState) {
@@ -1117,6 +1123,9 @@ void dspMailFromCpu(u32 m) {
 }
 
 void dspReset() {
+    musyxDspWait();  // RL-NX: a list on the DSP thread finishes, and its reply goes with the reset
+    u32 stale;
+    musyxDspTakeReply(stale);
     s_dspState = DspState::Reset;
     s_mailsFromDsp.clear();
     s_mailOutValid = false;
@@ -1431,6 +1440,14 @@ bool viIsFramebuffer(u32 addr) { return std::find(s_viFbs.begin(), s_viFbs.end()
 
 u8* aramBase() { return s_aram.data(); }
 
+// RL-NX: before a save state is taken or loaded (savestate.cpp), the DSP thread is done with guest memory. Saving, the
+// reply it has ready is posted now, as EV_DSP would at this safepoint, so the snapshot holds it; loading, it is dropped.
+void dspSettle(bool postReply) {
+    musyxDspWait();
+    u32 reply;
+    if (musyxDspTakeReply(reply) && postReply) dspPostMail(reply, true);
+}
+
 // Lines in the frame buffer the VI scans out: active lines per field (VTR ACV), times two
 // when interlaced (DCR NIN clear).
 u32 viXfbLines() {
@@ -1569,6 +1586,7 @@ void hwInit() {
     g_eventHandlers[EV_DI] = onDi;
     g_eventHandlers[EV_AI] = onAi;
     g_eventHandlers[EV_ARAM] = onAram;
+    g_eventHandlers[EV_DSP] = onDspReply;  // RL-NX: the DSP thread's list replies
     g_eventHandlers[EV_SI] = siPollAll;
     g_eventHandlers[EV_EXI2] = onAiCount;  // (slot reused for the AI sample counter interrupt)
     g_eventHandlers[EV_PE] = onPe;

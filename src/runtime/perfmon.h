@@ -25,7 +25,8 @@ extern "C" {
 /* Timed spans on the game thread, in ARM system counter ticks (19.2 MHz on the Switch; 0 elsewhere). */
 enum RlPmTimer {
     RLPM_IDLE = 0,   /* events.cpp idleWait: the guest has nothing to run until the next event */
-    RLPM_DSP,        /* musyx_dsp.cpp: one HLE DSP mail (MusyX command list / mixing) */
+    RLPM_DSP,        /* musyx_dsp.cpp: one MusyX command list mixed; on the DSP thread (its only writer) unless
+                        R2_DSP_THREAD=0, so with the thread on it is not game thread time */
     RLPM_DISC,       /* discRead (main.cpp; host_switch.cpp on the Switch): reading the disc image (DVD DMA, file loads) */
     RLPM_AUDIO,      /* audio_switch.cpp: handing a buffer to audout, on the game thread */
     RLPM_LC_DMA,     /* cpu.cpp lockedCacheDma: locked cache <-> RAM block moves */
