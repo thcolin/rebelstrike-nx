@@ -813,16 +813,24 @@ void psqStoreQv(Ctx& c, u32 addr, bool w, u32 gqr, double p0, double p1);
 struct PsPair {
     double a, b;
 };
-// Red Three: the quantized pair (types 4-7) inline, for an access inside one arena view. psqLoadQv/psqStoreQv were a
-// call per pair from the vertex routines (f_8003FC18, f_8003FA74, f_80040030: ~2.3 ms a frame in flight), and the call
-// made the caller spill its live FPR locals. Same conversions as psqLdDirect/psqStDirect (psq_quant.h loadT/storeT,
-// checked against load<T>/store<T> by switch/tools/psq_quant_test.cpp). 4 bytes are tested so that the 2-byte read of
-// loadT never leaves the view. Anything else (the locked cache, VM, IO, a watched address) takes psqLoadQv/psqStoreQv,
-// whose PERF LOG counters (psq_ld_q / psq_st_q) now count only those.
+// Red Three: the quantized pair (types 4-7) inline. psqLoadQv/psqStoreQv were a call per pair from the vertex routines
+// (f_8003FC18, f_8003FA74, f_80040030: ~2 ms a frame in flight), and the call made the caller spill its live FPR locals.
+// Those routines read their vertices from the VM region (config/GLRE64/vmsites.txt: F 8003FA74, 8003FB18 ...) and
+// write them to the gather pipe, so the inline path takes every view psqLdDirect/psqStDirect take: the arena, the
+// VM page, the locked cache, and for stores the pipe while the pair does not fill the 32-byte burst (gp + n below
+// g_gpLimitP; the burst itself stays in psqStDirect). Same conversions (psq_quant.h loadT/storeT, checked against
+// load<T>/store<T> by switch/tools/psq_quant_test.cpp). 4 bytes are tested so that the 2-byte read of loadT never
+// leaves the view. IO, a page split, a watched address and a burst take psqLoadQv/psqStoreQv, whose PERF LOG counters
+// (psq_ld_q / psq_st_q) now count only those.
 extern const psq::QuantScales g_psqScales RT_HIDDEN;  // cpu.cpp
+inline const u8* vmHitR(u32 a, u32 n);  // below (Stage 9, Stage 12)
+inline u8* vmHitW(u32 a, u32 n);
+inline const u8* lcHitR(u32 a, u32 n);
+inline u8* lcHitW(u32 a, u32 n);
 [[clang::always_inline]] inline bool psqLdQi(u8* M, u32 addr, bool w, u32 gqr, float& a, float& b) {
-    if (!inArenaN(addr, 4)) [[unlikely]] return false;
-    const u8* q = arenaPtrM(M, addr);
+    const u8* q = inArenaN(addr, 4) ? arenaPtrM(M, addr) : vmHitR(addr, 4);
+    if (!q) q = lcHitR(addr, 4);
+    if (!q) [[unlikely]] return false;
     const u32 t = (gqr >> 16) & 7;
     const float s = g_psqScales.load[(gqr >> 24) & 0x3F];
     a = psq::loadT(q, t, s);
@@ -830,12 +838,19 @@ extern const psq::QuantScales g_psqScales RT_HIDDEN;  // cpu.cpp
     return true;
 }
 [[clang::always_inline]] inline bool psqStQi(u8* M, u32 addr, bool w, u32 gqr, float f0, float f1) {
-    const u32 t = gqr & 7, one = psq::bytesT(t);
-    if (RT_WATCH_HIT(addr, 2 * one) || !inArenaN(addr, 4)) [[unlikely]] return false;
-    u8* q = arenaPtrM(M, addr);
+    const u32 t = gqr & 7, one = psq::bytesT(t), n = w ? one : 2 * one;
+    u8* q;
+    u8* const gp = g_gpCur;
+    const bool pipe = (addr & 0xFFFFFFF8u) == 0xCC008000u;
+    if (pipe) q = gp + n < g_gpLimitP ? gp : nullptr;  // g_gpLimitP null (FAST PIPE off): psqStoreQv
+    else if (RT_WATCH_HIT(addr, n)) q = nullptr;
+    else if (inArenaN(addr, 4)) q = arenaPtrM(M, addr);
+    else if (!(q = vmHitW(addr, 4))) q = lcHitW(addr, 4);
+    if (!q) [[unlikely]] return false;
     const float s = g_psqScales.store[(gqr >> 8) & 0x3F];
     psq::storeT(q, t, f0, s);
     if (!w) psq::storeT(q + one, t, f1, s);
+    if (pipe) g_gpCur = gp + n;
     return true;
 }
 [[clang::always_inline]] inline PsPair psqLd(Ctx& c, u8* M, u32 addr, bool w, u32 gqr) {
