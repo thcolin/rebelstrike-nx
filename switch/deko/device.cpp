@@ -1537,6 +1537,8 @@ void capture_image(const DkImageView& view, uint32_t width, uint32_t height,
     if (dkFenceWait(&fence, 1000000000) != DkResult_Success) {
         dklog("pixel capture frame %llu: %s timed out", (unsigned long long)lastFrame, label);
         block_free_deferred(readback.block);
+        readback = {};  // it is freed later: a larger capture must not free it again, nor another use it
+        readbackSize = 0;
         return;
     }
     uint64_t hash = 0xCBF29CE484222325ull;
