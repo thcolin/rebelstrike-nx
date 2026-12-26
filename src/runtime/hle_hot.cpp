@@ -22,6 +22,7 @@
 #include <arm_neon.h>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 #pragma clang fp contract(off)  // no fusing beyond the explicit vfma
 #endif
@@ -79,6 +80,17 @@ struct Pipe {
     void advance(u32 n) {  // n <= 32
         d += n;
         if (d >= buf + kKeep) [[unlikely]] sync();
+    }
+};
+
+struct Send {  // at most 32 bytes, straight into the gather buffer (64 bytes, less than 32 of them waiting)
+    u8* d = g_gpCur;
+    Send& b(u32 v) { return *d++ = u8(v), *this; }
+    Send& word(const u8* p) { return memcpy(d, p, 4), d += 4, *this; }
+    Send& w(u32 v) { return st32be(d, v), d += 4, *this; }
+    ~Send() {
+        g_gpCur = d;
+        if (d >= g_gpLimitP) gxGatherBurst();
     }
 };
 
@@ -665,6 +677,11 @@ struct Length {
     }
 };
 inline void single(Ctx& c, u32 n, double v) { c.f[n] = c.ps1[n] = double(float(v)); }
+inline void singles(Ctx& c, u32 n, Quad v) {  // registers n to n + 3, one value in both halves of each
+    const float64x2_t a = vcvt_f64_f32(lo(v)), b = vcvt_high_f64_f32(v);
+    vst1q_f64(&c.f[n], a), vst1q_f64(&c.f[n + 2], b);
+    vst1q_f64(&c.ps1[n], a), vst1q_f64(&c.ps1[n + 2], b);
+}
 
 // 0x8003EDB8: f1 = |r3|
 bool vecLength(Ctx& c) {
@@ -745,10 +762,17 @@ bool vecNormalizeFast(Ctx& c) {
 template <u32 Rows, u32 Points>
 bool gridStrips(Ctx& c) {
     if (!Pipe::ok()) return false;
-    Pipe pipe;
     auto twice = [](u32 v) { return (v << 16) | (v & 0xFFFF); };
     const u32 next = twice(c.r[4]);
     u32 row = twice(c.r[3]);
+    if constexpr (Rows == 1) {
+        Send().b(0x98).b(0).b(Points);
+        Send().w(row).w(row).w(row + next).w(row + next).w(row + 0x10001).w(row + 0x10001).w(row + next + 0x10001).w(row + next + 0x10001);
+        c.r[3] = row;
+        c.r[4] = next;
+        return true;
+    }
+    Pipe pipe;
     for (u32 r = 0; r < Rows; r++, row += next) {
         *pipe.d = 0x98;  // GX_DRAW_TRIANGLE_STRIP, vertex format 0
         pipe.d[1] = 0, pipe.d[2] = u8(Points);
@@ -761,7 +785,7 @@ bool gridStrips(Ctx& c) {
         }
     }
     pipe.sync();
-    c.r[3] = Rows > 1 ? row : twice(c.r[3]);
+    c.r[3] = row;
     c.r[4] = next;
     return true;
 }
@@ -865,16 +889,6 @@ inline u8* gxState(const Ctx& c, u32& addr) {
     addr = rd32S(memBase(), c.r[13] - 0x4C68u);
     return g_gpLimitP && inArena(addr) ? arenaPtr(addr) : nullptr;
 }
-struct Send {  // at most 32 bytes, straight into the gather buffer (64 bytes, less than 32 of them waiting)
-    u8* d = g_gpCur;
-    Send& b(u32 v) { return *d++ = u8(v), *this; }
-    Send& word(const u8* p) { return memcpy(d, p, 4), d += 4, *this; }
-    Send& w(u32 v) { return st32be(d, v), d += 4, *this; }
-    ~Send() {
-        g_gpCur = d;
-        if (d >= g_gpLimitP) gxGatherBurst();
-    }
-};
 constexpr u32 kPipeBase = 0xCC010000u;
 
 // 0x7F63A094, GXLoadTexObjPreLoaded: texture r3 with the cache regions r4 on map r5. The registers' numbers depend on
@@ -1028,6 +1042,136 @@ bool gxSetArray(Ctx& c) {
     return true;
 }
 
+// --- angles, a quaternion on a vector, a sort -----------------------------------------------------------------------
+// 0x8003D8A8: r3 = the sines of the angles f1, f2, f3, r4 = their cosines (the sines of the angle + pi/2). Quarter
+// turns, then x + k0 x^3 + k1 x^5 on the rest.
+bool sinCos3(Ctx& c) {
+    u8 *ps_ = wrPtr(c.r[3], 12), *pc = wrPtr(c.r[4], 12);
+    if (!ps_ || !pc) return false;
+    const u8* k = arenaPtr(0x8005F594u);
+    const Ps f0 = ld(k), f6 = ld(k + 8);  // k0, k1; 2 / pi, pi / 2
+    const float zero = lds(k + 16);
+    const Quad angle = {bflt(d2s(c.f[1])), bflt(d2s(c.f[2])), bflt(d2s(c.f[3])), 0.0f};
+    if (vaddvq_u32(vmvnq_u32(vceqq_f32(angle, angle)))) return false;  // a NaN converts to another integer here
+    struct Sine {
+        Quad y, part, sq, a, b, turns;  // y the sine, part the sum before the last term, a and b the last products
+        int32x4_t n;
+    };
+    auto sine = [&](Quad x) {
+        Sine s;
+        const uint32x4_t negative = vcltq_f32(x, vdupq_n_f32(zero));
+        const Quad q = vmulq_lane_f32(vabsq_f32(x), f6, 0);
+        s.n = vcvtq_s32_f32(q);
+        s.turns = vcvtq_f32_s32(s.n);
+        const Quad rest = vmulq_lane_f32(vsubq_f32(q, s.turns), f6, 1);
+        const Quad y0 = vbslq_f32(vtstq_s32(s.n, vdupq_n_s32(1)), vsubq_f32(rest, vdupq_lane_f32(f6, 1)), rest);
+        s.sq = vmulq_f32(y0, y0);
+        const uint32x4_t u = vreinterpretq_u32_s32(s.n);
+        const uint32x4_t flip = vshlq_n_u32(veorq_u32(vshrq_n_u32(u, 1), u), 31);  // the 2nd and 3rd quarter
+        const Quad y = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(y0), flip));
+        const Quad a = vmulq_f32(vmulq_lane_f32(y, f0, 0), s.sq);
+        s.a = vmulq_f32(a, s.sq);
+        s.b = vmulq_f32(vmulq_f32(vmulq_lane_f32(y, f0, 1), s.sq), s.sq);
+        const uint32x4_t sign = vshlq_n_u32(negative, 31);
+        const Quad part = vaddq_f32(y, a);
+        s.part = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(part), sign));
+        s.y = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(vaddq_f32(part, s.b)), sign));
+        return s;
+    };
+    const Sine s = sine(angle);
+    st(ps_, lo(s.y)), sts(ps_ + 8, vgetq_lane_f32(s.y, 2));
+    const Quad shifted = vaddq_f32(angle, vdupq_lane_f32(f6, 1));
+    const Sine t = sine(shifted);
+    st(pc, lo(t.y)), sts(pc + 8, vgetq_lane_f32(t.y, 2));
+    const u32 n0 = u32(vgetq_lane_s32(t.n, 0)), n1 = u32(vgetq_lane_s32(t.n, 1));
+    compared(c, order(vgetq_lane_f32(shifted, 2), zero));
+    c.r[5] = 0x8005F594u;
+    c.r[6] = 36;
+    c.r[7] = crPack(c.cr[0], c.cr[1], c.cr[2], c.cr[3], c.cr[4], c.cr[5], c.cr[6], c.cr[7]);
+    c.r[8] = n0 ^ 0x80000000u, c.r[9] = ((n0 >> 1) ^ n0) & 1;
+    c.r[10] = n1 & 1, c.r[11] = n1 ^ 0x80000000u, c.r[12] = ((n1 >> 1) ^ n1) & 1;
+    const Quad y01 = vzip1q_f32(t.y, t.part), y2 = vzip2q_f32(t.y, t.part), ab01 = vzip1q_f32(t.a, t.b);
+    toCtx4(c, 0, pair(f0, lo(y01)), pair(hi(y01), lo(y2)));
+    c.f[4] = bdbl(rd64(0x8005F558u));  // only its ps0
+    toCtx4(c, 5, pair(vdup_laneq_f32(t.sq, 0), f6), pair(vdup_laneq_f32(t.turns, 0), lo(ab01)));
+    toCtx4(c, 9, pair(vdup_laneq_f32(t.sq, 1), vrev64_f32(f6)), pair(vdup_laneq_f32(t.turns, 1), hi(ab01)));
+    toCtx(c, 13, vdup_laneq_f32(t.sq, 2));
+    return true;
+}
+
+// 0x7F209C4C: r3 = the vector r4 turned by the quaternion r5. The quaternion is read again after each store: it may
+// overlap the result.
+bool quatRotate(Ctx& c) {
+    const u8 *pv = rdPtr(c.r[4], 12), *pq = rdPtr(c.r[5], 16);
+    u8* pd = wrPtr(c.r[3], 12);
+    if (!pv || !pq || !pd) return false;
+    auto fma = [](float a, float b, float x) { return __builtin_fmaf(a, b, x); };
+    const float vx = lds(pv), vy = lds(pv + 4), vz = lds(pv + 8);
+    float x = lds(pq), y = lds(pq + 4), z = lds(pq + 8), w = lds(pq + 12);
+    // The product with the vector as a quaternion: w, x, y, z. fma(-a, b, -c) and not -fma(a, b, c): Clang compiles the
+    // recompiled body's -fmaF to fnmadd, which gives +0 where the terms cancel.
+    const float f8 = fma(-z, vz, -fma(x, vx, y * vy));
+    const float f7 = fma(w, vx, y * vz) - z * vy;
+    const float f4 = z * vx, f9 = x * vz, f10 = fma(w, vy, f4) - f9;
+    const float f5 = fma(w, vz, x * vy) - y * vx;
+    const float f6 = f10 * z;
+    sts(pd, fma(f5, y, fma(w, f7, -(f8 * x))) - f6);
+    x = lds(pq), y = lds(pq + 4), z = lds(pq + 8), w = lds(pq + 12);
+    const float f11 = fma(w, f10, -(f8 * y));
+    sts(pd + 4, fma(f7, z, f11) - f5 * x);
+    x = lds(pq), y = lds(pq + 4), z = lds(pq + 8), w = lds(pq + 12);
+    const float f8b = f8 * z, f0 = fma(w, f5, -f8b), f7b = f7 * y, f10b = fma(f10, x, f0) - f7b;
+    sts(pd + 8, f10b);
+    c.r[9] = c.r[3];
+    single(c, 0, f0);
+    singles(c, 3, Quad{vz, f4, f5, f6});
+    singles(c, 7, Quad{f7b, f8b, f9, f10b});
+    single(c, 11, f11), single(c, 12, y), single(c, 13, x);
+    return true;
+}
+
+// 0x7F3DB6A8: the order of 127 weights (r3 + 520), largest first, as bytes at r3 + 1538, and at +1536 the number that
+// reach the limit at +516. Equal weights compare by the words at +1028; where that word is 0 the weight becomes a
+// constant first. An exchange sort: elements equal in both keep the order its swaps give them, so it stays one.
+bool weightSort(Ctx& c) {
+    u8* const M = memBase();
+    constexpr u32 kCount = 127;
+    const u32 base = c.r[3], weights = base + 520, ties = base + 1028, order_ = base + 1538;
+    float weight[kCount];
+    u64 rank[kCount];  // the weight as an integer of the same order, then the word
+    const float limit = bflt(rd32V(M, base + 516));
+    if (limit != limit) return false;
+    const u32 none = rd32V(M, 0x7F7641C8u);
+    for (u32 i = 0; i < kCount; i++) {
+        const u32 tie = rd32V(M, ties + 4 * i);
+        if (!tie) wr32V(M, weights + 4 * i, none);
+        weight[i] = bflt(rd32V(M, weights + 4 * i));
+        if (weight[i] != weight[i]) return false;
+        const u32 bits = fbits(weight[i] + 0.0f);  // -0 is 0
+        rank[i] = u64(bits & 0x80000000u ? ~bits : bits | 0x80000000u) << 32 | tie;
+    }
+    u8 place[kCount];
+    for (u32 i = 0; i < kCount; i++) place[i] = u8(i);
+    for (u32 i = 0; i + 1 < kCount; i++) {
+        u64 best = rank[i];
+        u8 at = place[i];
+        for (u32 j = i + 1; j < kCount; j++)
+            if (best < rank[j]) std::swap(best, rank[j]), std::swap(at, place[j]);
+        place[i] = at;
+    }
+    for (u32 i = 0; i < kCount; i++) wr8V(M, order_ + i, place[i]);
+    u32 n = 0;
+    while (n < kCount && weight[place[n]] >= limit) n++;
+    compared(c, n < kCount ? 8 : order(weight[place[kCount - 1]], limit));
+    wr16V(M, base + 1536, n);
+    c.r[3] = c.r[5] = order_;
+    c.r[4] = ties;
+    c.r[6] = n;
+    c.r[12] = weights;
+    single(c, 13, limit);
+    return true;
+}
+
 }  // namespace
 #endif  // R2_HOT
 
@@ -1061,7 +1205,10 @@ bool gxSetArray(Ctx& c) {
     X(7F6370F4, gxFlushVat) \
     X(7F63A8E4, gxTexCoordSize) \
     X(7F63C928, gxMtxIndex) \
-    X(7F637410, gxSetArray)
+    X(7F637410, gxSetArray) \
+    X(8003D8A8, sinCos3) \
+    X(7F209C4C, quatRotate) \
+    X(7F3DB6A8, weightSort)
 
 #if defined(R2_HOT)
 namespace {

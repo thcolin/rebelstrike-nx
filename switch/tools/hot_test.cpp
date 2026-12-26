@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -24,7 +25,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace rt;
@@ -37,9 +40,17 @@ u8* g_vmWrite[kVmLen >> 12] RT_HIDDEN;
 constexpr u32 kPages = 8;                 // the VM pages in play, from kVmStart, on scattered host pages
 static u8 s_vmMem[kPages * 2 * 4096];
 static u8* vmHost(u32 page) { return s_vmMem + ((page * 5) % (kPages * 2)) * 4096; }
+static std::map<u32, std::array<u8, 4096>> s_const;  // the modules' constants the routines read: any numbers do
+static u8* constPage(u32 page) {
+    auto [it, fresh] = s_const.try_emplace(page);
+    if (fresh)
+        for (u32 i = 0; i < 1024; i++) st32be(&it->second[4 * i], fbits(std::pow(10.0f, float(i % 256) * 0.027f - 6.0f)));
+    return it->second.data();
+}
 static u32 s_faults = 0;
 u8* vmMiss(u32 a, bool write) {
     const u32 page = (a - kVmStart) >> 12;
+    if (page >= kPages && !write) return g_vmRead[page] = constPage(page);
     if (page >= kPages) {
         printf("access outside the test's memory: %08X\n", a);
         abort();
@@ -173,7 +184,7 @@ struct Routine {
     const char* name;
     GuestFn orig, native;
     std::function<void(Ctx&)> input;
-    std::string free;  // registers that do not count: "r0 f3 (both halves) p30 c0 ctr"
+    std::string free;  // registers that do not count: "r0 f3 (both halves) p30 c0 ctr"; "-0": nor the sign of a zero
     int calls;         // time mode
 };
 static std::vector<Routine> s_routines;
@@ -213,7 +224,9 @@ static int diff(const Routine& r, const Out& a, const Out& b, bool show) {
     for (int i = 0; i < 32; i++) {
         const std::string n = std::to_string(i);
         if (a.c.r[i] != b.c.r[i] && !isFree(r, "r" + n)) say("r%d: %08X, native %08X", i, a.c.r[i], b.c.r[i]);
-        auto same = [](double x, double y) { return dbits(x) == dbits(y) || (x != x && y != y); };
+        auto same = [&](double x, double y) {
+            return dbits(x) == dbits(y) || (x != x && y != y) || (x == 0 && y == 0 && isFree(r, "-0"));
+        };
         if (!same(a.c.f[i], b.c.f[i]) && !isFree(r, "f" + n)) say("f%d: %.17g, native %.17g", i, a.c.f[i], b.c.f[i]);
         if (!same(a.c.ps1[i], b.c.ps1[i]) && !isFree(r, "f" + n) && !isFree(r, "p" + n))
             say("ps1 of f%d: %.17g, native %.17g", i, a.c.ps1[i], b.c.ps1[i]);
@@ -531,6 +544,26 @@ static void routines() {
     });
     ROUTINE(7F63A8E4, "", 20000, [](Ctx& c) { gxInput(c), c.r[3] = rnd(8), c.r[4] = rnd(8); });
     ROUTINE(7F63C928, "", 20000, [](Ctx& c) { gxInput(c), c.r[3] = rnd(s_wild ? 0x7FFFFFFF : 10) - (s_wild ? 0x3FFFFFFF : 0); });
+    ROUTINE(8003D8A8, "", 20000, [](Ctx& c) {
+        c.r[3] = place(12), c.r[4] = place(12);
+        for (u32 i = 1; i <= 3; i++) c.f[i] = double(s_wild ? value() : unit() * 10.0f);
+        if (s_wild && !rnd(8)) c.f[1 + rnd(3)] = double(unit() * 1e10f);
+    });
+    // "-0": where the terms of a negated multiply-add cancel, Clang's choice of instruction decides the sign of the 0
+    ROUTINE(7F209C4C, "-0", 20000, [](Ctx& c) {
+        c.r[3] = place(12), c.r[4] = floats(3), c.r[5] = floats(4);
+        // an overlap in whole words: a stored NaN, whose payload is free, must not be read back as part of a number
+        if (c.r[3] - c.r[5] + 12 < 28) c.r[3] = c.r[5] + ((c.r[3] - c.r[5]) & ~3u);
+    });
+    // the recompiler's liveness: no caller uses these after it
+    ROUTINE(7F3DB6A8, "r0 r7 r8 r9 r10 r11 f0 c0 ctr ca", 200, [](Ctx& c) {
+        c.r[3] = place(1668);
+        putF(c.r[3] + 516, unit() * 100.0f);
+        for (u32 i = 0; i < 127; i++) {
+            putF(c.r[3] + 520 + 4 * i, rnd(3) ? unit() * 100.0f : s_wild ? value() : float(rnd(4)));
+            put32(c.r[3] + 1028 + 4 * i, rnd(3) ? rnd(3) : rnd());
+        }
+    });
     ROUTINE(7F637410, "", 20000, [](Ctx& c) {
         gxInput(c);
         c.r[3] = 9 + rnd(17), c.r[4] = rnd(), c.r[5] = rnd(s_wild ? 0xFFFFFFFF : 64);

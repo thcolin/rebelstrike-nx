@@ -126,3 +126,10 @@ abi     7F637410
 hle     VorbisInverse
 hle     VorbisBlockin
 hle     VorbisHeaders
+
+hle     8003D8A8
+abi     8003D8A8
+hle     7F209C4C
+abi     7F209C4C
+hle     7F3DB6A8
+abi     7F3DB6A8
