@@ -62,6 +62,10 @@ abi     ViewMapRows
 hle     GpuRingCreate
 hle     GpuRingDestroy
 
+# Boot crash: the boot GX FIFO's memory goes to the VM only after the switch to the new FIFO; the GPU wait in between wrote
+# commands over the VM's frame records (hle_game_glre64.cpp)
+hle     GfxFifoSetup
+
 # Language: R2_LANGUAGE picks the text and voices the USA disc carries (hle_game_glre64.cpp)
 hle     LanguageInit
 
