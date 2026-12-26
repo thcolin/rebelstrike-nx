@@ -1731,6 +1731,7 @@ extern "C" void aurora_switch_dk_init(uint32_t gxConfigVersion) {
 
     memory_init();
     load_builtin_shaders();
+    present_shaders_preload();
     window_wanted(R.width, R.height);  // the first swapchain at the current mode's size
     init_swapchain();
     g_testPattern = pattern_enabled();

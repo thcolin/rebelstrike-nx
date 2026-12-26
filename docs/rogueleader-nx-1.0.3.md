@@ -66,7 +66,7 @@ What does not help the limit of this port:
 | Fault | Fix there | Here |
 |---|---|---|
 | The GPU driver does not take a submission in time (2348-0006) and deko3d ends the program. Seen at a level start; the next version logged 49 such timeouts in 16 minutes, all taken after 1 to 9 tries | Stage 177, `submit_retry.h`, `2129ff0` | Exists: same wrapper |
-| Shader memory full: 32 MiB, never freed. The present shaders load last, and failing to load them ends the program | Stage 157: 64 MiB, present shaders first, `bc57ee0` | Exists, and close: the 5,023-shader pack takes 28.4 MiB, so about 600 more shaders fill it |
+| Shader memory full, never freed. The present shaders load last, and failing to load them ends the program | Stage 157: 64 MiB, present shaders first, `bc57ee0` | Exists, but far: 48 MiB here, of which a pack of 5,023 shaders takes 28.4 MiB. Taken: the present shaders first. A full memory then only costs draws |
 | Image memory grows by blocks of 32 MiB; deko3d ends the program when one does not fit | Stages 171 and 177: smaller blocks, 48 MiB kept free, texture caches emptied, `2129ff0` | Exists. The logs show 191 to 276 MiB never used after a few minutes |
 | A pixel capture that times out frees its buffer twice | `ce23569`, `device.cpp` | Exists, only with the capture options |
 | A stored pipeline with a texture coordinate source of 21 ends the program in the shader worker | `cache_validation.hpp`, `ce23569` | Exists. Never seen here |
@@ -90,6 +90,6 @@ What does not help the limit of this port:
 - Bind groups own their textures. A pass that goes through WebGPU instead of the direct path must not leave its groups in a
   cache that keeps them for hundreds of frames.
 - Their fast paths skipped the call that ends Aurora's 2D mode: the HUD stayed stretched after the reticle.
-- Shaders: 16:9 adds pipelines. With the 32 MiB limit above, a larger pack could stop the program at its first picture.
+- Shaders: 16:9 adds pipelines. The shader memory has room for about 3,400 more of them after a pack of 5,023.
 - GPU time there at 1280x720: 10 to 12 ms on average in heavy scenes, 15.7 ms at worst, at 460 MHz.
 - A test that takes a picture every 60 frames always sees the same one of three buffers. Use 61.
