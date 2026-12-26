@@ -18,7 +18,9 @@
 #include <csetjmp>
 #include <cmath>
 #include <cstdio>
+#include <cstddef>
 #include <cstdlib>
+#include <initializer_list>
 
 #include "ctx.h"
 #include "psq_quant.h"
@@ -37,11 +39,14 @@ struct Env {
     struct Call {
         u32 fn, r3, r4, r5;
         double f1, f2;
+        u32 watch;
     }* trace;                                     // the functions entered; the arguments are a hint only (see main)
     u32 traceLen, traceCap;
+    u32 watch;                                    // GEN_DIFF_WATCH=<hex>: which call wrote this word first differently
     u32 seed;
     u32 spLow, spHigh;                            // the guest stack: a run whose r1 leaves it is over
     const char* why;
+    bool junk;                                    // see traceEnter
     bool quiet;                                   // no interrupt; stop is raised by a timer
     volatile u32* irq;
 };
@@ -194,11 +199,16 @@ void stswi(Ctx&, u32, u32, u32) { quit("stswi"); }
 void rfi(Ctx&, u32) { quit("rfi"); }
 void illegal(Ctx&, u32, u32) { quit("illegal"); }
 void ctxResumed(Ctx&) { quit("ctxResumed"); }
+static u32 peek(u32 a) {
+    if (isVm(a)) return ld32be(E->frames[E->home[(a - kVmStart) >> 12]] + (a - kVmStart));
+    return inArena(a) ? ld32be(g_ram + (a ^ kGuestRamBase)) : 0;
+}
 static void checkSp(const Ctx& c) {
     if (c.r[1] < E->spLow || c.r[1] > E->spHigh) quit("stack");
 }
 static Ctx* s_ctx;
 static u32 s_sda[2];
+static u32 s_low;  // the lowest r1 since the last clearing (traceEnter)
 Ctx& curCtx() { return *s_ctx; }
 
 // An interrupt is always pending. The handler runs on the same Ctx and puts it back whole (threads.cpp
@@ -223,7 +233,21 @@ void mtmsr(Ctx& c, u32 v, u32 pc) {
 void traceEnter(Ctx& c, u32 a) {
     if (++E->calls > E->maxCalls) quit("calls");
     checkSp(c);
-    if (E->traceLen < E->traceCap) E->trace[E->traceLen++] = {a, c.r[3], c.r[4], c.r[5], c.f[1], c.f[2]};
+    // What earlier calls left below r1 is dead, and it differs between generations that save other registers there; a
+    // struct copied with its padding would carry it into memory. The deepest frame seen, plus its callee's.
+    const u32 low = (s_low < c.r[1] ? s_low : c.r[1]) - 0x1800;
+    memset(g_ram + (low ^ kGuestRamBase), 0, c.r[1] - low);
+    s_low = c.r[1];
+    // GEN_DIFF_JUNK=1, generation B: what the EABI calls garbage at a function's entry is garbage. A generation that keeps
+    // every register in the Ctx, against itself, then lists the functions whose result depends on it (uninitialised
+    // variables, saved contexts). The hand-written code and the compiler's helpers do pass registers that way.
+    const bool byHand = a - 0x7F605000u < 0x3C000u || a - 0x8003C000u < 0x6000u || a - 0x8001FF00u < 0x100u || a == 0x80017504u;
+    if (E->junk && !byHand) {
+        for (int i : {0, 11, 12}) c.r[i] = hash(E->calls + u32(i));
+        for (int i : {0, 9, 10, 11, 12, 13}) c.f[i] = c.ps1[i] = double(float(s32(hash(E->calls * 32 + u32(i))) >> 12) / 64);
+        for (int i : {0, 5, 6, 7}) c.cr[i] = u8(1u << (hash(E->calls + u32(i)) & 3));
+    }
+    if (E->traceLen < E->traceCap) E->trace[E->traceLen++] = {a, c.r[3], c.r[4], c.r[5], c.f[1], c.f[2], peek(E->watch)};
 }
 static GuestFn find(const FuncEntry* t, u32 n, u32 a) {
     u32 lo = 0, hi = n;
@@ -275,6 +299,7 @@ extern "C" bool gd_run(Env* env, Ctx* c, GuestFn fn) {
     for (u32 i = 0; i < 1024; i++) s_spr[i] = hash(i);
     s_tb = 0;
     s_ctx = c;
+    s_low = c->r[1];
     s_sda[0] = c->r[2], s_sda[1] = c->r[13];
     g_irqPending = !env->quiet;
     env->irq = &g_irqPending;
@@ -405,8 +430,10 @@ int main(int argc, char** argv) {
         u8* lc = static_cast<u8*>(calloc(1, kLockedCacheLen + 64));
         static Env env;
         const bool quiet = getenv("GEN_DIFF_QUIET") && atoi(getenv("GEN_DIFF_QUIET"));
+        const bool junk = getenv("GEN_DIFF_JUNK") && atoi(getenv("GEN_DIFF_JUNK"));
         if (quiet) signal(SIGALRM, [](int) { if (env.quiet && env.irq) *env.irq = 1; });
         env.ram = ram, env.lc = lc;
+        if (const char* e = getenv("GEN_DIFF_WATCH")) env.watch = u32(strtoul(e, nullptr, 16));
         for (auto& f : env.frames) f = static_cast<u8*>(mmap(nullptr, kVm, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0));
         std::vector<Env::Call> tr[2] = {std::vector<Env::Call>(1 << 13), std::vector<Env::Call>(1 << 13)};
         memcpy(ram, pMain, kMain);
@@ -447,9 +474,10 @@ int main(int argc, char** argv) {
                     for (u32 i = 0; i < kVmTestPages; i++) env.mapped[((kVmTest - kVmStart) >> 12) + i] = (pagesOut * (i + 3) >> 7) & 1;
                     env.calls = env.polls = 0, env.maxCalls = 4000, env.maxPolls = 20000, env.io = 1;
                     env.trace = tr[e].data(), env.traceLen = 0, env.traceCap = u32(tr[e].size());
-                    env.seed = addr + run, env.spLow = kStackBase + 0x10000, env.spHigh = kTop, env.why = "";
+                    env.seed = addr + run, env.spLow = kStackBase + 0x20000, env.spHigh = kTop, env.why = "";
                     end[e] = start;
                     env.quiet = quiet && e == 0;
+                    env.junk = junk && e == 1;
                     if (env.quiet) {
                         const itimerval t{{0, 20000}, {0, 20000}};
                         setitimer(ITIMER_REAL, &t, nullptr);
@@ -499,10 +527,21 @@ int main(int argc, char** argv) {
                         snprintf(b, sizeof b, " call #%u %08X/%08X after %08X", i, tr[0][i].fn, tr[1][i].fn, i ? tr[0][i - 1].fn : 0), diff += b;
                         break;
                     }
+                for (u32 i = 0; env.watch && i < std::min(n[0], n[1]); i++)
+                    if (tr[0][i].watch != tr[1][i].watch) {
+                        snprintf(b, sizeof b, " [watch: %08X/%08X at call #%u %08X, after %08X %08X %08X]", tr[0][i].watch, tr[1][i].watch, i, tr[0][i].fn,
+                                 i ? tr[0][i - 1].fn : 0, i > 1 ? tr[0][i - 2].fn : 0, i > 2 ? tr[0][i - 3].fn : 0), diff += b;
+                        break;
+                    }
+                if (!diff.empty() && getenv("GEN_DIFF_TRACE"))
+                    for (u32 i = 0; i < n[0]; i++) {
+                        const Env::Call &x = tr[0][i], &y = tr[1][i];
+                        printf("  #%u %08X/%08X r3 %X/%X r4 %X/%X r5 %X/%X f1 %g/%g watch %X/%X\n", i, x.fn, y.fn, x.r3, y.r3, x.r4, y.r4, x.r5, y.r5, x.f1, y.f1, x.watch, y.watch);
+                    }
                 // where to look first: the first call entered with other argument registers in the Ctx (which may be only
                 // an argument its caller did not store because the callee does not read it)
                 for (u32 i = 0; !diff.empty() && i < std::min(n[0], n[1]); i++)
-                    if (const Env::Call &x = tr[0][i], &y = tr[1][i]; memcmp(&x, &y, sizeof x)) {
+                    if (const Env::Call &x = tr[0][i], &y = tr[1][i]; memcmp(&x, &y, offsetof(Env::Call, watch))) {
                         snprintf(b, sizeof b, " [args #%u %08X r3 %X/%X r4 %X/%X r5 %X/%X f1 %g/%g f2 %g/%g]", i, x.fn, x.r3, y.r3, x.r4, y.r4, x.r5, y.r5, x.f1, y.f1, x.f2, y.f2), diff += b;
                         break;
                     }
@@ -519,7 +558,7 @@ int main(int argc, char** argv) {
                         if (end[0].cr[i] != end[1].cr[i]) snprintf(b, sizeof b, " cr%u=%X/%X", i, end[0].cr[i], end[1].cr[i]), diff += b;
                 } else cut++;
                 if (diff.empty()) ok++;
-                else if (bad++ < 200) printf("%08X run %u (%u calls, %s):%s\n", addr, run, calls[0], ret[0] ? "returned" : why[0], diff.c_str()), fflush(stdout);
+                else if (bad++ < 400) printf("%08X run %u (%u calls, %s):%s\n", addr, run, calls[0], ret[0] ? "returned" : why[0], diff.c_str()), fflush(stdout);
             }
         }
         printf("worker %u: %llu same, %llu different, %llu cut short\n", w, ok, bad, cut);
