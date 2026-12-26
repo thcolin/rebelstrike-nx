@@ -63,6 +63,12 @@ if(RL_NX_FASTMEM)
   add_compile_definitions(RL_NX_FASTMEM)
   message(STATUS "RL-NX: FASTMEM window and fault path compiled in (RL_NX_FASTMEM)")
 endif()
+# Red Three: RL_NX_VM_FLAT=1 - the game's virtual memory as 32 MiB of host memory next to the guest RAM arena, always resident
+# (src/runtime/ctx.h kVmFlat, vm.cpp). Rebel Strike only. 0 keeps the game's own paging through the page table.
+if(RL_NX_VM_FLAT)
+  add_compile_definitions(RL_NX_VM_FLAT)
+  message(STATUS "Red Three: flat VM region (RL_NX_VM_FLAT)")
+endif()
 
 # Dawn (Null + Tint), SDL3, Aurora (staged copy) and, optionally, the deko3d renderer.
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/Graphics.cmake")

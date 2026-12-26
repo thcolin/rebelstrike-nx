@@ -12,6 +12,26 @@
 # The loader's VM fault entry (DSI vector stub -> here): builds a 716-byte frame, calls the
 # pager kept at 0x800A1C28 as pager(2, frame) (game.h: pagerPtr), rfi
 8003d190 VMFaultEntry
+# The pager itself. 24-byte frame records: next, pool, virtual page, physical address (0x10000000: locked), previous, age.
+# r13-0x6CB8 page table (64 KiB, one fixed entry for each page of 0x7E000000-0x7FFFFFFF), r13-0x6CA4 ARAM slots, r13-0x6C90
+# page -> slot, r13-0x6C80 page -> oldest age it may take; pools at 0x80060A88 (six of 20 bytes), frames by age at 0x80060B00.
+800065cc VMAgePages              # periodic alarm, 15 ms (set by 0x80008274): the next 128 frames; a referenced one gets age 0, its R bit
+                                 # cleared and a tlbie, the others grow older. It is the source of nearly every tlbie in play
+80006800 VMEvictPage             # (frame record r3): to its ARAM slot when changed or without one; 0 when the slots are used up
+800069e0 VMPageIn                # (address r3, write r4, do not read ARAM r5, lock r6, pc r7) -> physical address: a free frame or the oldest
+80006e84 VMFirstWrite            # (address r3): a store to a page that still matched its ARAM slot; makes it writable, the slot reclaimable
+80006f90 VMDataFault             # the function at 0x800A1C28: (exception 2, frame): VMPageIn or VMFirstWrite
+800072cc VMLockPage              # (page r3, 1: do not read ARAM r4) -> physical address, for a device; from 0x7F201280 only (disc reads)
+8000740c VMStorePage             # (page r3): VMEvictPage and free the frame
+80007568 VMFreePage              # (page r3): drop the frame and the ARAM slot
+80007754 VMAddPhysical           # (address r3, bytes r4): MEM1 for frames
+800078e8 VMRemovePhysical        # (address r3): takes it back, its pages evicted or moved
+80007d58 VMInit                  # "--- GSYS VM init ---": tables, page table, the compressed code image, the alarm
+800084a4 VMSetPriority           # (address r3, bytes r4, priority r5)
+80008540 VMUnlockPage            # (page r3)
+800085e0 VMStoreRange            # (address r3, bytes r4)
+80008628 VMFreeRange             # (address r3, bytes r4), from HeapFree
+800086d8 VMBytesFree             # free frames + unused ARAM slots - 64 KiB; HeapAlloc (0x80004330) asks before it uses the virtual heap
 80026c9c OSGetTick               # mftb r3; blr
 80031e00 AIInitDMA               # AI DMA start/length registers (0xCC005030..)
 # MusyX, linked into the VM text (Rogue Leader has it in main.dol). r13 = 0x800A88A0.

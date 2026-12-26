@@ -158,6 +158,7 @@ void debugInit() {
         // RL-NX: a by-value watch has no block; let every store through to watchStore instead.
         g_watchBlock = physPtr(0, 4);
         g_watchBlockLen = g_watchBlock ? kGuestRamSize : 0;
+        if (kVmFlat && g_watchBlock) g_watchBlock -= kVmLen, g_watchBlockLen += kVmLen;  // Red Three: (else in MEM1)
     }
 }
 

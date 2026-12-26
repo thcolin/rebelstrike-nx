@@ -77,6 +77,7 @@ u64 guestStateHash() {
                         c.gqr[2],   c.gqr[3],   c.gqr[4],   c.gqr[5],   c.gqr[6],   c.gqr[7]};
     h = add(h, regs, sizeof regs);
     h = add(h, g_ram, kGuestRamSize);
+    if (kVmFlat) h = add(h, g_ram - kVmLen, kVmLen);  // Red Three: (else its pages are in MEM1 and ARAM)
     h = add(h, lockedCachePtr(), kLockedCacheLen);
     return h;
 }

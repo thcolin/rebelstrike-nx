@@ -5,8 +5,23 @@
 // 4 KiB frames in from ARAM on demand. We walk that page table on a TLB miss, keep the
 // referenced/changed bits the game's pager relies on, and deliver page faults to the game's
 // own handler (exception 2) exactly where the access happens.
+//
+// Red Three, RL_NX_VM_FLAT (ctx.h kVmFlat): none of that runs. The region is 32 MiB of host memory, every page always
+// there, and the game's pager idles: its frames stay free, its ARAM slots unused. What makes that sound in Rebel
+// Strike (addresses in config/GLRE64/symbols.txt): only the pager's own functions, 0x800065CC-0x80008760, touch its
+// frame, slot and page tables, so the physical address of a paged frame has three users:
+//   - the pager's ARAM DMA (VMPageIn 0x80006D08, VMEvictPage 0x80006908) and the copy of a frame to another pool
+//     (0x80007240): these run only for pages in frames, and there are none;
+//   - VMAddPhysical / VMRemovePhysical (0x80007754, 0x800078E8), which give MEM1 to the pager and take it back: with
+//     every frame free they only build and drop the free list;
+//   - VMLockPage (0x800072CC), whose one caller (0x7F201280, a disc read into virtual memory) hands the frame to
+//     DVDReadAsyncPrio: hle_VMLockPage below gives it the page's own place in the flat region, which physPtr knows.
+// A device given a virtual address directly (GX, ARAM, EXI, locked cache DMA) reads nothing on the console either.
+// What the game can notice: VMBytesFree (0x800086D8) stays at its highest, so HeapAlloc fills the virtual heap (0x7E000000-
+// 0x7F200000) by its addresses alone instead of turning to MEM1 when the ARAM slots run low.
 #include <unordered_map>
 
+#include "funcs.h"
 #include "runtime.h"
 #include "game.h"
 #include "perfmon.h"  // RL-NX: rl_pm VM counters
@@ -164,6 +179,7 @@ void vmAramReport() {
 }
 
 void vmFlushAll() {
+    if (kVmFlat) return;
     rl_pm.vmFlush++;
     memset(g_vmRead, 0, sizeof g_vmRead);
     memset(g_vmWrite, 0, sizeof g_vmWrite);
@@ -183,6 +199,7 @@ void mtsr(Ctx&, u32 n, u32 v) {
 u32 mfsr(Ctx&, u32 n) { return s_sr[n & 15]; }
 
 void tlbie(Ctx&, u32 ea) {
+    if (kVmFlat) return;
     if (isVm(ea)) {
         rl_pm.vmTlbie++;
         const u32 i = (ea - kVmStart) >> 12;
@@ -211,7 +228,29 @@ static void rwatchNote(u32 a) {
     }
 }
 
-bool vmMapped(u32 a) { return isVm(a) && walk(a).found; }
+// (flat: mapped from the moment the loader has unpacked the game's code there)
+bool vmMapped(u32 a) { return isVm(a) && (kVmFlat ? rd32(game::kGame.vmTextLo) != 0 : walk(a).found); }
+
+#if defined(RL_NX_VM_FLAT) && !defined(R2_HOOK_VMLockPage)
+#error "RL_NX_VM_FLAT: build-switch/gen has no VMLockPage hook, run switch/tools/gen-game.sh again"
+#endif
+#if defined(R2_HOOK_VMLockPage)
+// The pager's calls that work on one page (config/GLRE64/hooks.txt). With a flat VM no page is ever in a frame: the
+// translated bodies would search every frame for it, and unlock would write through the null it finds.
+void hle_VMLockPage(Ctx& c) {  // (page r3, 1: do not read it from ARAM r4) -> physical address
+    if (!kVmFlat) return orig_VMLockPage(c);
+    c.r[3] &= 0x3FFFF000u;
+}
+void hle_VMUnlockPage(Ctx& c) {
+    if (!kVmFlat) orig_VMUnlockPage(c);
+}
+void hle_VMStorePage(Ctx& c) {  // write the page back to ARAM and free its frame
+    if (!kVmFlat) orig_VMStorePage(c);
+}
+void hle_VMFreePage(Ctx& c) {  // free its frame and its ARAM slot
+    if (!kVmFlat) orig_VMFreePage(c);
+}
+#endif
 
 // RL-NX (audit 2026-11-27): per-frame distinct VM pages missed (one bit per 4 KiB page of the 32 MiB region),
 // and since start. Counters only: nothing here changes what vmMiss does. rlPmVmFrame (perfmon_switch.cpp,

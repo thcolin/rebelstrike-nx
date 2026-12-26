@@ -109,6 +109,7 @@ void ioWrite(u32 a, u32 v, int size);
 
 // --- VM region (vm.cpp) --------------------------------------------------------------------
 constexpr u32 kVmStart = 0x7E000000u, kVmLen = 0x02000000u;
+constexpr u32 kVmWindow = 0x70000000u;  // Red Three: where inArena's window starts with a flat VM
 // RL-NX (9.53): hidden on the Switch for the same reason as g_ram - the inline accessors below now read these
 // tables on every VM access, and a preemptible symbol under -fPIC would cost a GOT load each time.
 #if defined(__SWITCH__)
@@ -116,16 +117,34 @@ constexpr u32 kVmStart = 0x7E000000u, kVmLen = 0x02000000u;
 #else
 #define RT_HIDDEN
 #endif
+// Red Three: RL_NX_VM_FLAT=1 (switch/CMakeLists.txt) keeps the whole VM region in 32 MiB of host memory right below
+// the guest RAM arena, always resident. The game's pager then has nothing to do: no fault, no tlbie, no frame in MEM1
+// (vm.cpp says which physical accesses to a paged frame Rebel Strike makes, and what stands in for them). Guest
+// 0x7E000000-0x8FFFFFFF is one host block, so one window test covers the VM and the arena, and the V forms below are
+// the ordinary ones.
+#if defined(__SWITCH__) && defined(RL_NX_VM_FLAT)
+constexpr bool kVmFlat = true;
+#if defined(RL_NX_FASTMEM) || defined(R2_TWO_WINDOW)
+#error "RL_NX_VM_FLAT has its own window test: build it without RL_NX_FASTMEM and R2_TWO_WINDOW"
+#endif
+#if !defined(R2_GAME_GLRE64)
+#error "RL_NX_VM_FLAT needs the pager hooks of config/GLRE64/hooks.txt (VMLockPage): Rebel Strike only"
+#endif
+#else
+constexpr bool kVmFlat = false;
+#endif
 extern u8* g_vmRead[kVmLen >> 12] RT_HIDDEN;   // host page for reads (null: walk the page table)
 extern u8* g_vmWrite[kVmLen >> 12] RT_HIDDEN;  // host page for writes (null: walk, set C, check PP)
 u8* vmMiss(u32 a, bool write);       // may run the game's page fault handler
 inline bool isVm(u32 a) { return a - kVmStart < kVmLen; }
 inline u8* vmr(u32 a) {
+    if (kVmFlat) return g_vmRead[0] + (a - kVmStart);
     u8* p = g_vmRead[(a - kVmStart) >> 12];
     if (!p) [[unlikely]] p = vmMiss(a, false);
     return p + (a & 0xFFF);
 }
 inline u8* vmw(u32 a) {
+    if (kVmFlat) return g_vmWrite[0] + (a - kVmStart);
     u8* p = g_vmWrite[(a - kVmStart) >> 12];
     if (!p) [[unlikely]] p = vmMiss(a, true);
     return p + (a & 0xFFF);
@@ -183,10 +202,16 @@ inline bool inArena(u32 a) {
     return (a - kGuestRamBase) < kGuestRamSize || (a - kUncachedBase) < kUncachedLen;
 }
 #else
-inline bool inArena(u32 a) { return ((a ^ kGuestRamBase) & 0xF0000000u) == 0; }
+// Red Three: with a flat VM the window is 0x70000000-0x8FFFFFFF, the addresses whose bits 30-28 are all the inverse of
+// bit 31: a ^ (a >> 31, arithmetic) is then 0x7xxxxxxx (eor, cmp, branch). Nothing lives at 0x70000000-0x7DFFFFFF;
+// memInit allocates it too, so a stray access there stays off the host's heap.
+inline bool inArena(u32 a) {
+    if (kVmFlat) return s32(a ^ u32(s32(a) >> 31)) >= s32(kVmWindow);
+    return ((a ^ kGuestRamBase) & 0xF0000000u) == 0;
+}
 #endif
 // The mask serves both views: 0x80000000 + off and 0xC0000000 + off are the same arena byte.
-inline u8* arenaPtr(u32 a) { return g_ram + (a & kGuestRamMask); }
+inline u8* arenaPtr(u32 a) { return kVmFlat ? g_ram - kGuestRamBase + a : g_ram + (a & kGuestRamMask); }
 // RL-NX (9.53): rdSlow/wrSlow use Clang's preserve_most convention: the callee keeps x9-x15 too, so a recompiled
 // function no longer has to spill every live value it keeps in caller-saved registers around each call. The
 // 20:14 hardware run (build 19:58) sent ~93k VM reads, ~13k VM writes, ~56k locked-cache accesses and ~43k
@@ -331,7 +356,7 @@ inline void st32be(u8* p, u32 v) {
 #if defined(RL_NX_FASTMEM)
 inline u8* memBase() { return g_ram - kGuestRamBase; }
 #else
-inline u8* memBase() { return g_ram; }
+inline u8* memBase() { return kVmFlat ? g_ram - kGuestRamBase : g_ram; }  // Red Three: flat VM: M + a, as FASTMEM
 #endif
 // n bytes from a all inside one arena view: one test for a multi-word access (lmw/stmw, lfd/stfd, a psq pair)
 // instead of one per word. An access that straddles a view's end takes the word-by-word path.
@@ -347,7 +372,7 @@ inline bool inArenaN(u32 a, u32) { return inArena(a); }
 #if defined(RL_NX_FASTMEM)
 inline u8* arenaPtrM(u8* M, u32 a) { return M + a; }  // RL-NX (Stage 11): M is the window (see memBase)
 #else
-inline u8* arenaPtrM(u8* M, u32 a) { return M + u32(a ^ kGuestRamBase); }
+inline u8* arenaPtrM(u8* M, u32 a) { return kVmFlat ? M + a : M + u32(a ^ kGuestRamBase); }
 #endif
 #endif
 // Red Three: always_inline on these and on the V and L forms below. Clang -O3 declined to inline a plain `inline`
@@ -478,7 +503,7 @@ inline void wr32P(u8* M, u32 a, u32 v) {
 #if defined(RL_NX_FASTMEM)
 inline u8* stackPtr(u8* M, u32 a) { return M + a; }  // RL-NX (Stage 11): M is the window (see memBase)
 #else
-inline u8* stackPtr(u8* M, u32 a) { return M + (a & 0x0FFFFFFFu); }
+inline u8* stackPtr(u8* M, u32 a) { return kVmFlat ? M + a : M + (a & 0x0FFFFFFFu); }
 #endif
 inline u32 rd8S(u8* M, u32 a) { return *stackPtr(M, a); }
 inline u32 rd16S(u8* M, u32 a) {
@@ -930,6 +955,7 @@ struct PsPairF {
 // grew .text by 78 %). R2RECOMP_VMSITES=0 emits the ordinary forms.
 #if defined(__SWITCH__)
 inline const u8* vmHitR(u32 a, u32 n) {
+    if (kVmFlat) return nullptr;  // Red Three: inside the arena test's window
     const u32 o = a - kVmStart;
     if (o < kVmLen) {
         const u8* p = g_vmRead[o >> 12];
@@ -938,6 +964,7 @@ inline const u8* vmHitR(u32 a, u32 n) {
     return nullptr;
 }
 inline u8* vmHitW(u32 a, u32 n) {
+    if (kVmFlat) return nullptr;
     const u32 o = a - kVmStart;
     if (o < kVmLen && !RT_WATCH_HIT(a, n)) {
         u8* p = g_vmWrite[o >> 12];

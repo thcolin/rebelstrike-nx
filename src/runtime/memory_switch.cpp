@@ -518,10 +518,18 @@ bool memInit() {
              g_rlFmBase);
     }
 #else
-    g_ram = allocAligned(kGuestRamSize + kArenaSlack, 0x10000);  // RL-NX (Stage 3): + slack (ctx.h inArena)
+    const u32 low = kVmFlat ? kGuestRamBase - kVmWindow : 0;  // Red Three: a flat VM (ctx.h): the window below the arena
+    g_ram = allocAligned(low + kGuestRamSize + kArenaSlack, 0x10000);  // RL-NX (Stage 3): + slack (ctx.h inArena)
     if (!g_ram) {
-        logf("mem", "cannot allocate the %u MiB guest RAM arena", kGuestRamSize >> 20);
+        logf("mem", "cannot allocate the %u MiB guest RAM arena", (low + kGuestRamSize) >> 20);
         return false;
+    }
+    g_ram += low;
+    if (kVmFlat) {
+        u8* const vm = g_ram - kVmLen;
+        memset(vm, 0, kVmLen);
+        for (u32 i = 0; i < kVmLen >> 12; i++) g_vmRead[i] = g_vmWrite[i] = vm + (i << 12);
+        logf("mem", "flat VM: 0x%08X-0x%08X at %p, always resident", kVmStart, kVmStart + kVmLen - 1, vm);
     }
     memset(g_ram, 0, kGuestRamSize + kArenaSlack);
     s_lockedCache = allocAligned(kLockedCacheSize, 0x1000);
@@ -543,6 +551,8 @@ u8* fiberStackRegion() { return s_stacks; }
 // property of the *guest* address only: the physical one is the same byte either way.
 u8* physPtr(u32 phys, u32 len) {
     phys &= 0x3FFFFFFF;
+    // Red Three: a page of the flat VM the game locked for a disc read (vm.cpp, hle_VMLockPage)
+    if (kVmFlat && phys >= (kVmStart & 0x3FFFFFFF) && len <= 0x40000000u - phys) return g_ram - 0x40000000 + phys;
     if (phys >= kMem1Mapped || len > kMem1Mapped - phys) return nullptr;
     return g_ram + phys;
 }
@@ -557,6 +567,7 @@ void memSaveState(state::Writer& w) {
     w.bytes(g_ram, kMem1Mapped);  // with the heap extension
     w.bytes(s_lockedCache, kLockedCacheSize);
     w.bytes(memPtr(kPortArena), kPortArenaSize);
+    if (kVmFlat) w.bytes(g_ram - kVmLen, kVmLen);
 }
 
 void memLoadState(state::Reader& r) {
@@ -564,6 +575,7 @@ void memLoadState(state::Reader& r) {
     r.bytes(g_ram, kMem1Mapped);
     r.bytes(s_lockedCache, kLockedCacheSize);
     r.bytes(memPtr(kPortArena), kPortArenaSize);
+    if (kVmFlat) r.bytes(g_ram - kVmLen, kVmLen);
 }
 
 }  // namespace rt

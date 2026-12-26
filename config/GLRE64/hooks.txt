@@ -52,3 +52,9 @@ hle     HudPanels
 
 # Language: R2_LANGUAGE picks the text and voices the USA disc carries (hle_game_glre64.cpp)
 hle     LanguageInit
+
+# The pager's calls on one page: nothing to do with a flat VM, the translated bodies otherwise (src/runtime/vm.cpp, kVmFlat)
+hle     VMLockPage
+hle     VMUnlockPage
+hle     VMStorePage
+hle     VMFreePage

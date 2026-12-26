@@ -85,6 +85,7 @@ RUN=("$DKP/msys2/usr/bin/env.exe"
     -DRL_NX_ICOUNT=$([ "${RL_NX_ICOUNT:-0}" = 0 ] && echo OFF || echo ON) \
     -DRL_NX_ORACLE=$([ "${RL_NX_ORACLE:-0}" = 0 ] && echo OFF || echo ON) \
     -DRL_NX_FASTMEM=$([ "${RL_NX_FASTMEM:-0}" = 0 ] && echo OFF || echo ON) \
+    -DRL_NX_VM_FLAT=$([ "${RL_NX_VM_FLAT:-0}" = 0 ] && echo OFF || echo ON) \
     -DRL_NX_GAME_OPT="${RL_NX_GAME_OPT:--O3}" \
     -DRL_NX_GAME_PIC="${RL_NX_GAME_PIC:-}" \
     -DRL_NX_GAME_INLINE="${RL_NX_GAME_INLINE:-}" \

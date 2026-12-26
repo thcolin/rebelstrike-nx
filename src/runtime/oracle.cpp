@@ -100,6 +100,7 @@ u8* s_locked = nullptr;       // 16 KiB: the locked cache, saved across both pas
 bool s_inProbe = false;
 u64 s_pass = 0, s_fail = 0, s_skip = 0;
 
+constexpr u32 kLow = kVmFlat ? kVmLen : 0;  // Red Three: a flat VM (ctx.h) is guest memory right below g_ram: copied and hashed too
 constexpr u64 kSteps = 400000;  // interpreter step limit for one function body
 
 inline u64 add(u64 h, const void* p, size_t n) { return XXH3_64bits_withSeed(p, n, h); }
@@ -115,7 +116,7 @@ u64 stateHash(const Ctx& c, const u8* mem, const u8* locked) {
                         c.dar,     c.dsisr,   c.resvAddr, c.gqr[0],   c.gqr[1],   c.gqr[2],   c.gqr[3],
                         c.gqr[4],  c.gqr[5],  c.gqr[6],   c.gqr[7]};
     h = add(h, regs, sizeof regs);
-    h = add(h, mem, kGuestRamSize);
+    h = add(h, mem - kLow, kLow + kGuestRamSize);
     h = add(h, locked, kLockedCacheLen);
     return h;
 }
@@ -130,11 +131,11 @@ GuestFn findFn(u32 pc) {
 // Returns the hash of the resulting Ctx + memory, or 0 with hitLimit set if it did not return.
 // RL-NX (9.55): per-64 KiB chunk hashes of each pass's memory, and its final Ctx, so a mismatch can say WHAT
 // differs (which registers, which memory) instead of only that something did.
-constexpr u32 kChunk = 64u << 10, kChunks = kGuestRamSize / kChunk;
+constexpr u32 kChunk = 64u << 10, kChunks = (kLow + kGuestRamSize) / kChunk;
 u64 s_chunks[2][kChunks];
 Ctx s_outCtx[2];
 u64 runOne(const Ctx& start, u32 pc, bool interpreted, bool& hitLimit) {
-    memcpy(s_scratch, g_ram, kGuestRamSize);
+    memcpy(s_scratch - kLow, g_ram - kLow, kLow + kGuestRamSize);
     memcpy(lockedCachePtr(), s_locked, kLockedCacheLen);
     u8* const live = g_ram;
     g_ram = s_scratch;  // every guest access in both engines goes through memPtr() -> g_ram
@@ -149,7 +150,7 @@ u64 runOne(const Ctx& start, u32 pc, bool interpreted, bool& hitLimit) {
     memcpy(savedR, g_vmRead, sizeof savedR);
     memcpy(savedW, g_vmWrite, sizeof savedW);
     auto toScratch = [live](u8* p) -> u8* {
-        return p && p >= live && p < live + kGuestRamSize ? s_scratch + (p - live) : nullptr;
+        return p && p >= live - kLow && p < live + kGuestRamSize ? s_scratch + (p - live) : nullptr;
     };
     for (u32 i = 0; i < (kVmLen >> 12); i++) {
         g_vmRead[i] = toScratch(g_vmRead[i]);
@@ -202,14 +203,14 @@ u64 runOne(const Ctx& start, u32 pc, bool interpreted, bool& hitLimit) {
     // pass saves different (stale) values into the frames of the calls it made. Both passes get that range zeroed.
     if (!hitLimit && abiCmp) {
         const u32 sp = start.r[1];
-        if (inArena(sp) && (sp & kGuestRamMask) >= kChunk)
+        if (isMem1(sp) && (sp & kGuestRamMask) >= kChunk)
             memset(s_scratch + ((sp & kGuestRamMask) - kChunk), 0, kChunk);
     }
     if (!hitLimit) {
         h = stateHash(work, s_scratch, lockedCachePtr());
         const int k = interpreted ? 0 : 1;  // RL-NX (9.55): for the mismatch report
         s_outCtx[k] = work;
-        for (u32 i = 0; i < kChunks; i++) s_chunks[k][i] = XXH3_64bits(s_scratch + size_t(i) * kChunk, kChunk);
+        for (u32 i = 0; i < kChunks; i++) s_chunks[k][i] = XXH3_64bits(s_scratch - kLow + size_t(i) * kChunk, kChunk);
     }
     g_ram = live;
     memcpy(g_vmRead, savedR, sizeof savedR);  // RL-NX (9.55): the live TLB back, no scratch pointer survives
@@ -272,13 +273,14 @@ void oracleProbe(u32 pc, Ctx& c) {
     if (!s_done.insert(pc).second) return;
     if (!s_scratch) {
         captureVmCode();  // RL-NX (9.55): before anything can overwrite the image
-        s_scratch = static_cast<u8*>(calloc(1, kGuestRamSize + kArenaSlack));  // RL-NX (Stage 3): + slack (ctx.h inArena)
+        s_scratch = static_cast<u8*>(calloc(1, kLow + kGuestRamSize + kArenaSlack));  // RL-NX (Stage 3): + slack (ctx.h inArena)
         s_locked = static_cast<u8*>(malloc(kLockedCacheLen));
         if (!s_scratch || !s_locked) {
             logf("oracle", "no memory for the 256 MiB scratch arena: oracle test off");
             s_on = false;
             return;
         }
+        s_scratch += kLow;
     }
     s_inProbe = true;
     memcpy(s_locked, lockedCachePtr(), kLockedCacheLen);
@@ -332,7 +334,7 @@ void oracleProbe(u32 pc, Ctx& c) {
             int nch = 0;
             for (u32 i = 0; i < kChunks; i++)
                 if (s_chunks[0][i] != s_chunks[1][i]) {
-                    if (nch++ < 6) snprintf(buf, sizeof buf, " mem@%08X", kGuestRamBase + i * kChunk), d += buf;
+                    if (nch++ < 6) snprintf(buf, sizeof buf, " mem@%08X", kGuestRamBase - kLow + i * kChunk), d += buf;
                 }
             if (nch) snprintf(buf, sizeof buf, " (%d chunk(s) of 64 KiB differ)", nch), d += buf;
             logf("oracle", "%08X differs:%s", pc, d.empty() ? " (locked cache only)" : d.c_str());
