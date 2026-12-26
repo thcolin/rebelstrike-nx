@@ -150,18 +150,24 @@ static void hudEdgesFrame() {
 // the size in use: 0x8000A7A4 lends the ring's last bytes to another user until 0x8000A824 takes them back.
 // Red Three also reads the stream object from r31 here. Our generated code keeps r31 in a local across this call
 // (c.r[31] is stale), so this goes by the store's address and return address alone. R2_NO_RING_CLAMP=1: as before.
+// The ring now lives in MEM1's extension with a pad after it (hle_GpuRingCreate): the cut is for stores past the pad.
 static constexpr u32 kRingObjPtr = 0x800A88A0u - 0x7FE0u;
 static constexpr u32 kStreamFlushLr = 0x7F3A95DCu;  // the store of 0x7F3A9570
-struct GpuRing { u32 lo = 0, hi = 0, use = 0; };    // physical; use: the end of the part in use
+// A header in guest memory, so save states carry it: +0 the heap block the game made for the ring, +4 kRingMagic
+static constexpr u32 kRingHdr = 0x80000000u + kMem1Size, kRingExtBase = kRingHdr + 0x20u;
+static constexpr u32 kRingMagic = 0x52335247u;  // "R3RG"
+static constexpr u32 kRingPad = 0x4000u;
+struct GpuRing { u32 lo = 0, hi = 0, use = 0, pad = 0; };  // physical; use: the end of the part in use
 static bool gpuRing(GpuRing& r) {
     const u32 ring = rd32(kRingObjPtr);
     // (the object is in the VM heap: read only when its page is mapped, which never runs the game's pager)
     if (!(ring - 0x80000000u < kMem1Size - 0x48u) && !(isVm(ring) && vmMapped(ring) && vmMapped(ring + 0x47))) return false;
     const u32 base = rd32(ring + 0x34), size = rd32(ring + 0x44), use = rd32(ring + 0x40);
-    if (base - 0x80000000u >= kMem1Size || (base & 0x1F) || !size || (size & 0x7FF) || size > kMem1Size) return false;
+    if (base - 0x80000000u >= kMem1Mapped || (base & 0x1F) || !size || (size & 0x7FF) || size > kMem1Size) return false;
     r.lo = base & 0x01FFFFFFu;
     r.hi = r.lo + size;
     r.use = use && use < size ? r.lo + use : r.hi;
+    r.pad = base == kRingExtBase ? kRingPad : 0;
     return true;
 }
 
@@ -171,14 +177,73 @@ u32 lockedCacheStoreLimit(u32 mem, u32 bytes) {
     GpuRing r;
     if (off || !gpuRing(r)) return bytes;
     const u32 p = mem & 0x01FFFFFFu;
-    const u32 end = curCtx().lr == kStreamFlushLr ? r.use : r.hi;  // (the bytes lent out are not the streams')
-    if (p < r.lo || p >= r.hi || p + bytes <= end) return bytes;
+    const bool lent = curCtx().lr == kStreamFlushLr && r.use < r.hi;  // (the bytes lent out are not the streams')
+    const u32 end = lent ? r.use : r.hi + r.pad;
+    if (p < r.lo || p >= r.hi + r.pad || p + bytes <= end) return bytes;
     const u32 kept = p < end ? end - p : 0;
     static int n = 0;
     if (n++ < 20)
         logf("ring", "locked cache store to %08X (%X bytes, lr %08X) cut to %X: GPU ring %08X-%08X, in use to %08X", mem, bytes,
              curCtx().lr, kept, r.lo, r.hi, r.use);
     return kept;
+}
+
+// The ring's size comes from the level, for the game's 4:3 view; the matrix streams store whole 4 KiB blocks before they
+// check for its end. It is moved to MEM1's 8 MiB extension (kMem1Ext, which no Rebel Strike code uses), twice the level's
+// size and with a pad after it that the game is never told about. The game's heap keeps a 4 KiB block in its place, which
+// it gets back to free. R2_RING=off: the game's own ring.
+static bool ringExt() {
+    static const bool on = [] {
+        const char* e = getenv("R2_RING");
+        return !(e && (!strcmp(e, "off") || !strcmp(e, "0")));
+    }();
+    return on;
+}
+
+// 0x8000AAB0 (size r3), from the level load 0x7F313448; interrupts off, as the original turns them on at its end
+void hle_GpuRingCreate(Ctx& c) {
+    constexpr u32 kCap = (kMem1Ext - 0x20u - kRingPad) & ~0x7FFu;
+    const u32 lr = c.lr, size = c.r[3], bigger = std::min(size * 2, kCap) & ~0x7FFu;
+    if (!ringExt() || !size || size > kMem1Size / 2 || (size & 0x1F) || bigger < size) return orig_GpuRingCreate(c);
+    f_80022F20(c);  // OSDisableInterrupts
+    const u32 msr = c.r[3];
+    c.r[3] = 0x1000u;
+    c.lr = lr;
+    orig_GpuRingCreate(c);
+    const u32 ring = rd32(kRingObjPtr);
+    const u32 block = ring - 0x80000000u < kMem1Size - 0x78u || isVm(ring) ? rd32(ring + 0x34) : 0;
+    if (!block) fatal("GPU ring not made (object %08X)", ring);  // (the game would have no ring either)
+    wr32(kRingHdr, block);
+    wr32(kRingHdr + 4, kRingMagic);
+    // the ring as 0x8000A744 resets it, at the new base
+    for (u32 at : {0x34u, 0x38u, 0x3Cu}) wr32(ring + at, kRingExtBase);
+    wr32(ring + 0x40, bigger);
+    wr32(ring + 0x44, bigger);
+    if (u8* h = physPtr(kRingExtBase, bigger + kRingPad)) memset(h, 0, bigger + kRingPad);
+    c.r[3] = msr;
+    c.lr = lr;
+    f_80022F48(c);  // OSRestoreInterrupts
+    c.lr = lr;
+    static int logged = 0;
+    if (logged++ < 64) logf("ring", "GPU ring %08X-%08X (the game's size %X)", kRingExtBase, kRingExtBase + bigger, size);
+}
+
+// 0x8000AB4C, at the level's end: frees +0x34, so the heap's own block goes back there first
+void hle_GpuRingDestroy(Ctx& c) {
+    const u32 lr = c.lr;
+    f_80022F20(c);  // OSDisableInterrupts (the original turns them off itself, then back to off)
+    const u32 msr = c.r[3], ring = rd32(kRingObjPtr);
+    if ((ring - 0x80000000u < kMem1Size - 0x78u || isVm(ring)) && rd32(ring + 0x34) == kRingExtBase) {
+        if (rd32(kRingHdr + 4) != kRingMagic) fatal("GPU ring in the extension without its heap block");
+        wr32(ring + 0x34, rd32(kRingHdr));
+        wr32(kRingHdr + 4, 0);
+    }
+    c.lr = lr;
+    orig_GpuRingDestroy(c);
+    c.r[3] = msr;
+    c.lr = lr;
+    f_80022F48(c);  // OSRestoreInterrupts
+    c.lr = lr;
 }
 
 // The per-frame loop 0x7F35DEF0 walks the map cells under the view: its iterator TileCellNext (0x7F35F294) steps a frustum
