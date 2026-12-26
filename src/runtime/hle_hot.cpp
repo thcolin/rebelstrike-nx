@@ -857,6 +857,177 @@ bool tileFind(Ctx& c) {
     return true;
 }
 
+// --- GX register writes --------------------------------------------------------------------------------------------
+// SDK functions that keep a copy of a register, change some bits and send it down the pipe. G is the SDK's state
+// structure (its address is at r13 - 0x4C68); +2 is its "a draw may need a flush" flag, +0x5AC its dirty bits. A word
+// that is only copied stays in guest byte order.
+inline u8* gxState(const Ctx& c, u32& addr) {
+    addr = rd32S(memBase(), c.r[13] - 0x4C68u);
+    return g_gpLimitP && inArena(addr) ? arenaPtr(addr) : nullptr;
+}
+struct Send {  // at most 32 bytes, straight into the gather buffer (64 bytes, less than 32 of them waiting)
+    u8* d = g_gpCur;
+    Send& b(u32 v) { return *d++ = u8(v), *this; }
+    Send& word(const u8* p) { return memcpy(d, p, 4), d += 4, *this; }
+    Send& w(u32 v) { return st32be(d, v), d += 4, *this; }
+    ~Send() {
+        g_gpCur = d;
+        if (d >= g_gpLimitP) gxGatherBurst();
+    }
+};
+constexpr u32 kPipeBase = 0xCC010000u;
+
+// 0x7F63A094, GXLoadTexObjPreLoaded: texture r3 with the cache regions r4 on map r5. The registers' numbers depend on
+// the map: six tables of 8 bytes from r13 - 0x73B8. A palette (flag 2 clear) needs the game's callback: recompiled body.
+bool gxLoadTexObj(Ctx& c) {
+    u32 g;
+    u8* const G = gxState(c, g);
+    const u32 map = c.r[5], tables = c.r[13] - 0x73B8u + map;
+    u8 *obj = wrPtr(c.r[3], 32), *region = wrPtr(c.r[4], 8);
+    if (!G || !obj || !region || map > 7 || !inArena(tables) || !(obj[31] & 2)) return false;
+    const u8* t = arenaPtr(tables);
+    obj[0] = t[0], obj[4] = t[8], obj[8] = t[16];
+    region[0] = t[24], region[4] = t[32];
+    obj[12] = t[40];
+    Send().b(0x61).word(obj).b(0x61).word(obj + 4).b(0x61).word(obj + 8).b(0x61).word(region).b(0x61).word(region + 4)
+        .b(0x61).word(obj + 12);
+    c.r[6] = ld32be(region);
+    c.r[7] = ld32be(obj + 8);
+    c.r[8] = ld32be(obj + 4);
+    memcpy(G + 0x514 + 4 * map, obj + 8, 4);
+    memcpy(G + 0x534 + 4 * map, obj, 4);
+    G[0x5AF] |= 1;
+    G[2] = G[3] = 0;
+    c.r[0] = c.lr;
+    c.r[3] = ld32be(G + 0x5AC);
+    c.r[4] = g + 4 * map;
+    c.r[5] = g;
+    c.cr[0] = 4;
+    return true;
+}
+
+// 0x7F63B978, GXSetTevOrder: stage r3, texture coordinate r4, map r5 (0x100: disabled), color r6
+bool gxSetTevOrder(Ctx& c) {
+    u32 g;
+    u8* const G = gxState(c, g);
+    const u32 stage = c.r[3], map = c.r[5], color = c.r[6];
+    if (!G || stage > 15 || (color != 0xFF && color > 15)) return false;
+    const u32 half = srawi(c, stage, 1);
+    const u32 at = 4 * addeCarry(c, half, 0) + 0x100;  // two stages a register
+    u8* const reg = G + at;
+    st32be(G + 0x554 + 4 * stage, map);
+    const u32 mapNo = (map & ~0x100u) < 8 ? map & ~0x100u : 0, coordOn = s32(c.r[4]) < 8, coord = coordOn ? c.r[4] : 0;
+    const u32 used = ld32be(G + 0x598), bit = 1u << stage;
+    st32be(G + 0x598, coordOn ? used | bit : used & ~bit);
+    const u32 colorNo = color == 0xFF ? 7 : ld32be(arenaPtr(0x8004B398u + 4 * color));
+    const u32 on = map != 0xFF && !(map & 0x100);
+    const u32 field = (mapNo & 7) | (coord & 7) << 3 | on << 6 | (colorNo & 7) << 7;
+    const u32 shift = stage & 1 ? 12 : 0;
+    const u32 v = (ld32be(reg) & ~(0x3FFu << shift)) | field << shift;
+    st32be(reg, v);
+    Send().b(0x61).w(v);
+    G[2] = G[3] = 0;
+    G[0x5AF] |= 1;
+    c.r[0] = ld32be(G + 0x5AC);
+    c.r[3] = g;
+    c.r[4] = v;
+    c.r[5] = kPipeBase;
+    c.r[7] = g + at;
+    c.r[8] = used;
+    c.r[9] = mapNo;
+    c.r[10] = g + 0x598;
+    c.cr[0] = map != 0xFF && (map & 0x100) ? 4 : 2;
+    return true;
+}
+
+// 0x7F6370F4: the three VAT registers of each vertex format whose bit is set in +0x5AB
+bool gxFlushVat(Ctx& c) {
+    u32 g;
+    u8* const G = gxState(c, g);
+    if (!G) return false;
+    u32 dirty = G[0x5AB];
+    if (dirty) {
+        const u32 last = 31 - u32(__builtin_clz(dirty));
+        for (; dirty; dirty &= dirty - 1) {
+            const u32 f = u32(__builtin_ctz(dirty));
+            const u8* v = G + 4 * f;
+            Send().b(0x08).b(0x70 | f).word(v + 0x1C).b(0x08).b(0x80 | f).word(v + 0x3C).b(0x08).b(0x90 | f).word(v + 0x5C);
+        }
+        c.r[4] = ld32be(G + 0x3C + 4 * last);
+        c.r[5] = last | 0x80;
+        c.r[6] = ld32be(G + 0x1C + 4 * last);
+        c.r[8] = 8;
+    }
+    G[0x5AB] = 0;
+    c.r[0] = 0;
+    c.r[3] = c.r[10] = g;
+    c.r[7] = kPipeBase;
+    c.r[9] = 7, c.r[11] = 32, c.r[12] = 8;
+    c.cr[0] = 2;
+    return true;
+}
+
+// 0x7F63A8E4: the size of the texture on map r3 as the scale of texture coordinate r4 (SU_SSIZE, SU_TSIZE)
+bool gxTexCoordSize(Ctx& c) {
+    u32 g;
+    u8* const G = gxState(c, g);
+    const u32 map = c.r[3], coord = c.r[4];
+    if (!G || map > 7 || coord > 7) return false;
+    const u32 size = ld32be(G + 0x514 + 4 * map), mode = ld32be(G + 0x534 + 4 * map);
+    u8 *const s = G + 0xB8 + 4 * coord, *const t = G + 0xD8 + 4 * coord;
+    const u32 repeatS = (mode & 3) == 1, repeatT = ((mode >> 2) & 3) == 1;
+    st32be(s, (ld32be(s) & 0xFFFE0000u) | repeatS << 16 | (size & 0x3FF));
+    st32be(t, (ld32be(t) & 0xFFFE0000u) | repeatT << 16 | ((size >> 10) & 0x3FF));
+    Send().b(0x61).word(s).b(0x61).word(t);
+    G[2] = G[3] = 0;
+    c.r[0] = 0;
+    c.r[3] = ld32be(t);
+    c.r[4] = kPipeBase;
+    c.r[5] = 0x61;
+    c.r[6] = repeatT;
+    c.r[7] = g + 4 * coord;
+    c.r[8] = g;
+    c.r[9] = mode;
+    c.r[10] = repeatS;
+    c.ca = ((mode >> 2) & 3) <= 1;
+    return true;
+}
+
+// 0x7F63C928: the matrix index registers of the positions and texture coordinates 0-3 (r3 < 5) or 4-7, to the CP and XF
+bool gxMtxIndex(Ctx& c) {
+    u32 g;
+    u8* const G = gxState(c, g);
+    if (!G) return false;
+    const u32 second = s32(c.r[3]) >= 5;
+    const u8* v = G + 0x80 + 4 * second;
+    Send().b(0x08).b(0x30 + 0x10 * second).word(v).b(0x10).w(0x1018 + second).word(v);
+    G[2] = 0, G[3] = 1;
+    c.cr[0] = crS(s32(c.r[3]), 5, 0);
+    c.r[0] = 1;
+    c.r[3] = g;
+    c.r[4] = ld32be(v);
+    c.r[5] = kPipeBase;
+    return true;
+}
+
+// 0x7F637410, GXSetArray: attribute r3, address r4, stride r5; the four indexed XF arrays are kept in G
+bool gxSetArray(Ctx& c) {
+    u32 g;
+    u8* const G = gxState(c, g);
+    if (!G) return false;
+    const u32 array = (c.r[3] == 25 ? 10 : c.r[3]) - 9, base = c.r[4] & 0x3FFFFFFF, stride = c.r[5] & 0xFF;
+    const s32 xf = s32(addCarry(c, array, 0xFFFFFFF4u));
+    Send().b(0x08).b(array | 0xA0).w(base).b(0x08).b(array | 0xB0).w(stride);
+    const bool kept = xf >= 0 && xf < 4;
+    if (kept) st32be(G + 0x88 + 4 * xf, base), st32be(G + 0x98 + 4 * xf, stride);
+    c.r[0] = kept ? 4 * u32(xf) : u32(xf);
+    c.r[3] = kept ? g + 4 * u32(xf) : kPipeBase;
+    c.r[4] = stride;
+    c.r[6] = array;
+    c.cr[0] = xf < 0 ? 8 : crS(xf, 4, 0);
+    return true;
+}
+
 }  // namespace
 #endif  // R2_HOT
 
@@ -884,7 +1055,13 @@ bool tileFind(Ctx& c) {
     X(8003F804, (gridStrips<4, 10>)) \
     X(8003F8B4, (gridStrips<2, 6>)) \
     X(8003F934, (gridStrips<1, 4>)) \
-    X(7F36B53C, tileFind)
+    X(7F36B53C, tileFind) \
+    X(7F63A094, gxLoadTexObj) \
+    X(7F63B978, gxSetTevOrder) \
+    X(7F6370F4, gxFlushVat) \
+    X(7F63A8E4, gxTexCoordSize) \
+    X(7F63C928, gxMtxIndex) \
+    X(7F637410, gxSetArray)
 
 #if defined(R2_HOT)
 namespace {

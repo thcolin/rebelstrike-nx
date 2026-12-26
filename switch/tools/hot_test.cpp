@@ -250,6 +250,7 @@ static void prepare(const Routine& r, Ctx& c, Image& m) {
         }
     for (u32 i = 0; i < kPages; i++) g_vmRead[i] = g_vmWrite[i] = vmHost(i);
     s_next = kData;
+    g_gpLimitP = g_gpLimit;
     for (int i = 0; i < 32; i++) c.r[i] = rnd(), c.f[i] = double(unit()), c.ps1[i] = double(unit());
     for (int i = 0; i < 8; i++) c.cr[i] = u8(1u << (1 + rnd(3)));
     c.ctr = rnd(), c.lr = rnd() & ~3u, c.ca = rnd(2);
@@ -443,6 +444,13 @@ static void tileInput(Ctx& c) {
     c.r[4] = t.first, c.r[5] = t.second;
 }
 
+// --- GX: the SDK's state structure, its address where the functions read it
+constexpr u32 kGx = kData + 0x8000;
+static void gxInput(Ctx& c) {
+    put32(c.r[13] - 0x4C68, kGx);
+    if (s_wild && !rnd(4)) g_gpLimitP = rnd(2) ? nullptr : g_gpLimit;
+}
+
 // counted_<address>: the recompiled body as hle_hot.cpp calls it (hot_test.sh)
 #define COUNTED(addr)                   \
     void rt::counted_##addr(Ctx& c) {   \
@@ -505,6 +513,29 @@ static void routines() {
     ROUTINE(8003F8B4, grids, 5000, grid);
     ROUTINE(8003F934, grids, 20000, grid);
     ROUTINE(7F36B53C, "ca", 20000, tileInput);  // no compiled code reads the carry of a call
+    ROUTINE(7F63A094, "", 20000, [](Ctx& c) {
+        gxInput(c);
+        c.r[3] = place(32) & ~3u, c.r[4] = place(8), c.r[5] = rnd(8);
+        if (((c.r[4] - c.r[3] + 8) & 0x3FFFFFFF) < 48) c.r[4] = kGx - 64;  // the flag below stays as written
+        wr8(c.r[3] + 31, rnd() | 2);  // no palette: the game's callback is not here
+    });
+    ROUTINE(7F63B978, "", 20000, [](Ctx& c) {
+        gxInput(c);
+        c.r[3] = rnd(16), c.r[4] = rnd(4) ? rnd(8) : 0xFF, c.r[5] = rnd(4) ? rnd(8) : rnd(2) ? 0xFF : 0x100 | rnd(8);
+        c.r[6] = rnd(4) ? rnd(9) : 0xFF;
+        if (s_wild && !rnd(8)) c.r[5] = rnd();
+    });
+    ROUTINE(7F6370F4, "", 20000, [](Ctx& c) {
+        gxInput(c);
+        wr8(kGx + 0x5AB, rnd(3) ? 1u << rnd(8) : s_wild ? rnd() : 0);
+    });
+    ROUTINE(7F63A8E4, "", 20000, [](Ctx& c) { gxInput(c), c.r[3] = rnd(8), c.r[4] = rnd(8); });
+    ROUTINE(7F63C928, "", 20000, [](Ctx& c) { gxInput(c), c.r[3] = rnd(s_wild ? 0x7FFFFFFF : 10) - (s_wild ? 0x3FFFFFFF : 0); });
+    ROUTINE(7F637410, "", 20000, [](Ctx& c) {
+        gxInput(c);
+        c.r[3] = 9 + rnd(17), c.r[4] = rnd(), c.r[5] = rnd(s_wild ? 0xFFFFFFFF : 64);
+        if (s_wild && !rnd(8)) c.r[3] = rnd();
+    });
 }
 
 int main(int argc, char** argv) {
