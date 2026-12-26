@@ -71,6 +71,8 @@ AURORA_SRC=build-switch/aurora-patched
 # Windows temp dir)
 # RL_NX_DEKO_DEBUG=1 links libdeko3dd, which checks every deko3d call and reports a failing one
 # instead of aborting - the only way to see why dkSwapchainCreate (or any other call) refused.
+# Red Three: Rebel Strike keeps its virtual memory flat (ctx.h kVmFlat); Rogue Leader has no pager hooks for it.
+RL_NX_VM_FLAT="${RL_NX_VM_FLAT:-$([ "$(cat build-switch/gen/GAME 2>/dev/null)" = GSWE64 ] && echo 0 || echo 1)}"
 mkdir -p build-switch/tmp
 T="$(cygpath -m "$PWD/build-switch/tmp")"
 RUN=("$DKP/msys2/usr/bin/env.exe"
@@ -85,7 +87,7 @@ RUN=("$DKP/msys2/usr/bin/env.exe"
     -DRL_NX_ICOUNT=$([ "${RL_NX_ICOUNT:-0}" = 0 ] && echo OFF || echo ON) \
     -DRL_NX_ORACLE=$([ "${RL_NX_ORACLE:-0}" = 0 ] && echo OFF || echo ON) \
     -DRL_NX_FASTMEM=$([ "${RL_NX_FASTMEM:-0}" = 0 ] && echo OFF || echo ON) \
-    -DRL_NX_VM_FLAT=$([ "${RL_NX_VM_FLAT:-0}" = 0 ] && echo OFF || echo ON) \
+    -DRL_NX_VM_FLAT=$([ "$RL_NX_VM_FLAT" = 0 ] && echo OFF || echo ON) \
     -DRL_NX_GAME_OPT="${RL_NX_GAME_OPT:--O3}" \
     -DRL_NX_GAME_PIC="${RL_NX_GAME_PIC:-}" \
     -DRL_NX_GAME_INLINE="${RL_NX_GAME_INLINE:-}" \
