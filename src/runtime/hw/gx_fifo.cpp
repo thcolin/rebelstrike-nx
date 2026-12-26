@@ -510,9 +510,10 @@ void gpWalk(const u8* src, size_t n) {
 // Feed the bytes between the CP read and write pointers to the command splitter. With the
 // breakpoint enabled the GP stops when its read pointer reaches it (the game keeps one trailing
 // its own write pointer and moves it from the breakpoint interrupt).
-void cpRun() {
-    if (!(s_cpCr & CR_READ)) return;  // GP FIFO reading disabled
-    if (!s_cpEnd || s_cpEnd <= s_cpBase) return;
+// True when it looked (and updated the interrupt line).
+bool cpRun() {
+    if (!(s_cpCr & CR_READ)) return false;  // GP FIFO reading disabled
+    if (!s_cpEnd || s_cpEnd <= s_cpBase) return false;
     int guard = 0;
     while (s_cpRp != s_cpWp && guard++ < 1000000) {
         if ((s_cpCr & CR_BP) && s_cpRp == s_cpBp) {
@@ -546,6 +547,7 @@ void cpRun() {
         parseChunk(src, n);
     }
     cpUpdateIrq();
+    return true;
 }
 
 u32 regPair(u32 lo, u32 hi) { return (u32(s_cpReg[hi / 2] & 0x3FF) << 16) | s_cpReg[lo / 2]; }
@@ -738,9 +740,7 @@ bool burstStore(const u8* src) {
     return true;
 }
 void burst() {
-    if (!burstStore(s_gp)) return;
-    cpRun();
-    cpUpdateIrq();  // watermarks (cpRun returns early while reading is off)
+    if (burstStore(s_gp) && !cpRun()) cpUpdateIrq();  // watermarks, while reading is off
 }
 }  // namespace
 
@@ -781,7 +781,7 @@ void gxGatherBurst() {
     s_stats.bytes += 32;
     burst();
     const u32 rest = gpLen() - 32;
-    if (rest) memcpy(s_gp, s_gp + 32, rest);
+    memcpy(s_gp, s_gp + 32, 32);  // more than rest: a constant size is two loads and stores, not a call
     gpSetLen(rest);
 }
 
@@ -801,10 +801,7 @@ void gxGatherBulk(const u8* p, u32 n) {
     bool linked = burstStore(s_gp);
     for (u32 i = 1; i < bursts; i++, p += 32) linked = burstStore(p);
     s_stats.bytes += 32 * bursts;
-    if (linked) {
-        cpRun();
-        cpUpdateIrq();
-    }
+    if (linked && !cpRun()) cpUpdateIrq();
     const u32 rest = (len + n) % 32;
     memcpy(s_gp, p, rest);
     gpSetLen(rest);
