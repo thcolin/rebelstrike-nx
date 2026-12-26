@@ -30,6 +30,12 @@ using s32 = int32_t;
 using s64 = int64_t;
 
 #if defined(__SWITCH__)
+#define RT_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define RT_HIDDEN
+#endif
+
+#if defined(__SWITCH__)
 // --- RL-NX: the Switch memory model -------------------------------------------------------
 // A Horizon app gets no 4 GiB fixed reservation and no user-visible page faults, so the guest's
 // RAM window is a single 256 MiB arena: guest address 0x80000000 is g_ram[0] and masking the top
@@ -77,7 +83,9 @@ inline void icountAdd(u32 n) {
 struct Ctx;                        // defined below
 void oracleProbe(u32 pc, Ctx& c);  // oracle.cpp: this body vs the interpreter, from the same bytes (PERF_PLAN 0b-ii)
 #endif
-extern volatile u32 g_irqPending;  // nonzero when an interrupt/event wants service
+// Red Three: hidden like g_ram. Every loop back-edge reads g_irqPending and every function entry g_trace; through the GOT
+// each read was one more dependent load.
+extern volatile u32 g_irqPending RT_HIDDEN;  // nonzero when an interrupt/event wants service
 extern bool g_watch;               // R2_WATCH: report guest stores to an address range
 // RL-NX: on the Switch the store watch is compiled out of the guest stores (build with -DRL_NX_WATCH to
 // get it back). Every guest store reloaded g_watch from memory first (a store through a byte pointer may
@@ -111,12 +119,7 @@ void ioWrite(u32 a, u32 v, int size);
 constexpr u32 kVmStart = 0x7E000000u, kVmLen = 0x02000000u;
 constexpr u32 kVmWindow = 0x70000000u;  // Red Three: where inArena's window starts with a flat VM
 // RL-NX (9.53): hidden on the Switch for the same reason as g_ram - the inline accessors below now read these
-// tables on every VM access, and a preemptible symbol under -fPIC would cost a GOT load each time.
-#if defined(__SWITCH__)
-#define RT_HIDDEN __attribute__((visibility("hidden")))
-#else
-#define RT_HIDDEN
-#endif
+// tables on every VM access, and a preemptible symbol under -fPIC would cost a GOT load each time. (RT_HIDDEN)
 // Red Three: RL_NX_VM_FLAT=1 (switch/CMakeLists.txt) keeps the whole VM region in 32 MiB of host memory right below
 // the guest RAM arena, always resident. The game's pager then has nothing to do: no fault, no tlbie, no frame in MEM1
 // (vm.cpp says which physical accesses to a paged frame Rebel Strike makes, and what stands in for them). Guest
@@ -1236,7 +1239,7 @@ void stswi(Ctx& c, u32 rs, u32 ea, u32 n);
 [[noreturn]] void illegal(Ctx& c, u32 pc, u32 word);
 [[noreturn]] void rfi(Ctx& c, u32 pc);
 void traceEnter(Ctx& c, u32 addr);
-extern bool g_trace;
+extern bool g_trace RT_HIDDEN;
 
 // OSSaveContext returns twice: its caller keeps a jump buffer that a later OSLoadContext
 // of the same context jumps back to (see threads.cpp).
