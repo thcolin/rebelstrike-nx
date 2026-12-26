@@ -1311,12 +1311,6 @@ void prepareArrays(const u8* p) {
 u32 texRegBase(u32 map) { return map < 4 ? 0x80 + map : 0xA0 + (map - 4); }
 bool isPalette(u32 fmt) { return fmt == 8 || fmt == 9 || fmt == 10; }
 
-u64 hashBytes(const u8* p, u32 n) {
-    u64 h = 1469598103934665603ull;  // FNV-1a (palettes are at most 512 bytes)
-    for (u32 i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
-    return h;
-}
-
 // Bind the palette the texture names (TX_SETTLUT: TMEM offset + format) to an Aurora slot.
 u32 bindTlut(u32 tlutReg) {
     const u32 tmem = tlutReg & 0x3FF, fmt = (tlutReg >> 10) & 3;
@@ -1326,7 +1320,7 @@ u32 bindTlut(u32 tlutReg) {
     const u32 bytes = ld.entries * 2;
     const u8* src = physPtr(ld.addr, bytes);
     if (!src) return 0;
-    const u64 key = hashBytes(src, bytes) ^ (u64(fmt) << 60) ^ (u64(ld.entries) << 40);
+    const u64 key = XXH3_64bits(src, bytes) ^ (u64(fmt) << 60) ^ (u64(ld.entries) << 40);
     u32& id = s_tlutIds[key];
     if (!id) id = s_nextTlutId++;
     u32 slot = 0;
