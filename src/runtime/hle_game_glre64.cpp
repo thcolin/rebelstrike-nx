@@ -5,6 +5,7 @@
 #include "runtime.h"
 #include "savestate.h"
 #include "settings.h"
+#include "vorbis_native.h"
 #include "hw/gx_fifo.h"
 
 #include <algorithm>
@@ -42,6 +43,25 @@ void hle_LanguageInit(Ctx& c) {
     }
     c.lr = lr;
     logf("lang", "language %d (R2_LANGUAGE=%s)", lang, getenv("R2_LANGUAGE"));
+}
+
+// The streamed audio's Vorbis decoder (vorbis_native.h). It runs in the DVD interrupt that brings a piece of a stream,
+// on the game thread: the translated library took 4 to 5 ms every fourth frame or so. R2_STREAM_NATIVE=0 goes back to it;
+// both work on the same guest state.
+static bool streamNative() {
+    static const bool on = [] {
+        const char* e = getenv("R2_STREAM_NATIVE");
+        const bool v = !e || *e != '0';
+        logf("stream", "Vorbis: %s code (R2_STREAM_NATIVE)", v ? "native" : "the game's");
+        return v;
+    }();
+    return on;
+}
+void hle_VorbisInverse(Ctx& c) {
+    if (!streamNative() || !vorbisInverse(c)) orig_VorbisInverse(c);
+}
+void hle_VorbisBlockin(Ctx& c) {
+    if (!streamNative() || !vorbisBlockin(c)) orig_VorbisBlockin(c);
 }
 
 // Hold B to skip a cutscene. Rebel Strike lets Start skip only some cutscenes (the launch

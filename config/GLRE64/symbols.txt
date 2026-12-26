@@ -54,3 +54,8 @@
                                  # OSGetLanguage only on a European marker; the USA disc gets 0 (English) whatever the console says
 7f20faa4 SetLanguage             # (language r3, slot r4): slot 0 text (staticGame/<us,gb,de,sp,fr,it,jp>), 1 the second text slot,
                                  # 2 voice (r3voice_<eng,ger,fre,jap>_all.vdy). Languages: 0 US, 1 GB, 2 DE, 3 ES, 4 FR, 5 IT, 6 JP
+# Streamed audio: a C++ libvorbis 1.0 in the VM text, 0x7F605000-0x7F616200 (the .vsp, .vdy and .vid files are
+# Factor 5's containers around Vorbis packets). An object of 0xF8 bytes with its own heap: create 0x7F60513C (malloc, free,
+# heap size), headers 0x7F6051DC, decode 0x7F6052AC (object, data, size, channel mask, output, user), destroy 0x7F605240.
+7f610ec0 VorbisInverse           # mapping0_inverse(object, vorbis_block, mapping): floors, residue, coupling, MDCT, window
+7f60b080 VorbisBlockin           # vorbis_synthesis_blockin(vorbis_dsp_state, vorbis_block): overlap-add, to s16
