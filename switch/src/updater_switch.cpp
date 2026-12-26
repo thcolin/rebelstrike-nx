@@ -29,7 +29,14 @@ extern "C" void pc_log_line(const char* fmt, ...);
 // RL-NX (2026-11-27): the updater asks the game to leave at its next frame boundary (gx_bridge.cpp ensureFrame ->
 // relaunch_switch.cpp), which returns to hbloader when a relaunch was requested and ends the process otherwise.
 static bool g_quitGo = false;
-extern "C" int rlnxRelaunchRequested(void) { return g_quitGo ? 1 : 0; }
+// R2_QUIT_AFTER=<seconds>: the same way out on a timer, so a scripted measurement run ends by itself.
+extern "C" int rlnxRelaunchRequested(void) {
+    static const u64 quitAt = [] {
+        const char* v = getenv("R2_QUIT_AFTER");
+        return v && atoi(v) > 0 ? armGetSystemTick() + armNsToTicks(u64(atoi(v)) * 1000000000ull) : 0;
+    }();
+    return g_quitGo || (quitAt && armGetSystemTick() >= quitAt) ? 1 : 0;
+}
 
 // Set by CMake from PROJECT_VERSION; the fallback only keeps the file compiling on its own.
 #ifndef RL_NX_VERSION
