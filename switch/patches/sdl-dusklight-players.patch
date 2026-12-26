@@ -1,0 +1,249 @@
+One SDL joystick a player, made of one or more of Horizon's controller slots (switch/include/nx_slots.h): the console
+in handheld mode and a wireless controller can be two players, and a player keeps his place while his controller is off.
+
+--- a/src/joystick/switch/SDL_sysjoystick.c
++++ b/src/joystick/switch/SDL_sysjoystick.c
+@@ -27,6 +27,7 @@
+ #include <switch.h>
+ 
+ #include "../SDL_sysjoystick.h"
++#include "nx_slots.h"
+ 
+ // Button index -> libnx HidNpadButton flag. The index order defines the
+ // gamepad mapping below.
+@@ -66,12 +67,17 @@
+     int count;                            // 2 motors (handheld, dual Joy-Cons, Pro), 1 (single Joy-Con)
+     HidVibrationDeviceHandle handles[2];
+ } SWITCH_RumbleSlot;
+-static SWITCH_RumbleSlot g_rumble[SWITCH_MAX_PLAYERS];
++static SWITCH_RumbleSlot g_rumble[NX_SRCS];
+ 
+ // Hint the app sets to "0" to silence rumble (SFA-NX's minus menu, switch_menu.cpp). Unset or "1" = on.
+ #define SWITCH_HINT_RUMBLE "SDL_SWITCH_RUMBLE"
+ 
+-static PadState g_pads[SWITCH_MAX_PLAYERS];
++// One SDL joystick a player. A player has one or more of Horizon's slots (nx_slots.h): bit n of g_mask[player] is
++// g_pads[n]. While a game is played (SWITCH_SetPlayers), a player whose controller goes off keeps his place.
++static PadState g_pads[NX_SRCS];
++static unsigned g_mask[SWITCH_MAX_PLAYERS], g_own[SWITCH_MAX_PLAYERS], g_playing;
++static SDL_AtomicInt g_players; // the ports of the game being played, bit n: port n + 1; 0 in the menus
++void SWITCH_SetPlayers(int ports) { SDL_SetAtomicInt(&g_players, ports); }
+ static bool g_connected[SWITCH_MAX_PLAYERS];
+ static SDL_JoystickID g_instance_ids[SWITCH_MAX_PLAYERS];
+ static SDL_JoystickID g_next_instance_id = 1;
+@@ -88,9 +94,26 @@
+ 
+ static void SWITCH_UpdateConnections(bool send_events)
+ {
++    unsigned on = 0;
++    for (int i = 0; i < NX_SRCS; ++i) {
++        padUpdate(&g_pads[i]);
++        if (padIsConnected(&g_pads[i])) {
++            on |= 1u << i;
++        }
++    }
++    const unsigned play = (unsigned)SDL_GetAtomicInt(&g_players);
++    if (play) {
++        if (!g_playing) {
++            SDL_memcpy(g_own, g_mask, sizeof(g_own));
++        }
++        nx_match_players(on, play, g_own, g_mask);
++    } else {
++        nx_players(on, g_mask);
++    }
++    g_playing = play;
++
+     for (int slot = 0; slot < SWITCH_MAX_PLAYERS; ++slot) {
+-        padUpdate(&g_pads[slot]);
+-        const bool connected = padIsConnected(&g_pads[slot]);
++        const bool connected = g_mask[slot] != 0;
+         if (connected == g_connected[slot]) {
+             continue;
+         }
+@@ -111,6 +134,17 @@
+     }
+ }
+ 
++// The player (0-3) a joystick is, or -1
++int SWITCH_PlayerOfJoystick(SDL_JoystickID id)
++{
++    for (int slot = 0; slot < SWITCH_MAX_PLAYERS; ++slot) {
++        if (id && g_instance_ids[slot] == id) {
++            return slot;
++        }
++    }
++    return -1;
++}
++
+ static bool SWITCH_JoystickInit(void)
+ {
+     SDL_zeroa(g_connected);
+@@ -124,10 +158,11 @@
+     // and stick layout, so one Joy-Con works as a standalone controller (single
+     // or multiplayer). Dual/Pro/Handheld/GameCube pads are unaffected.
+     hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);
+-    padInitialize(&g_pads[0], HidNpadIdType_No1, HidNpadIdType_Handheld);
+-    padInitialize(&g_pads[1], HidNpadIdType_No2);
+-    padInitialize(&g_pads[2], HidNpadIdType_No3);
+-    padInitialize(&g_pads[3], HidNpadIdType_No4);
++    static const HidNpadIdType ids[NX_SRCS] = { HidNpadIdType_Handheld, HidNpadIdType_No1, HidNpadIdType_No2,
++                                                HidNpadIdType_No3, HidNpadIdType_No4 };
++    for (int i = 0; i < NX_SRCS; ++i) {
++        padInitialize(&g_pads[i], ids[i]);
++    }
+ 
+     SWITCH_UpdateConnections(false);
+     for (int slot = 0; slot < SWITCH_MAX_PLAYERS; ++slot) {
+@@ -183,8 +218,9 @@
+ 
+ static SDL_GUID SWITCH_JoystickGetDeviceGUID(int device_index)
+ {
+-    (void)device_index;
+-    return SDL_CreateJoystickGUIDForName("Nintendo Switch Controller");
++    SDL_GUID guid = SDL_CreateJoystickGUIDForName("Nintendo Switch Controller");
++    guid.data[15] = (Uint8)SWITCH_DeviceIndexToSlot(device_index); // Aurora pins a port to a GUID: one a player
++    return guid;
+ }
+ 
+ static SDL_JoystickID SWITCH_JoystickGetDeviceInstanceID(int device_index)
+@@ -236,12 +272,8 @@
+ // SDL's two motor strengths (0-65535) as HD rumble: the low motor at 160 Hz, the high one at 320 Hz (the
+ // frequencies libnx's own example and most games use), the same on both sides of the controller. SDL stops a
+ // rumble itself when its duration ends by calling this with 0, 0.
+-static bool SWITCH_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble)
++static bool SWITCH_RumbleSource(int slot, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble)
+ {
+-    if (!joystick->hwdata) {
+-        return SDL_Unsupported();
+-    }
+-    const int slot = joystick->hwdata->slot;
+     PadState *pad = &g_pads[slot];
+     SWITCH_RumbleSlot *r = &g_rumble[slot];
+ 
+@@ -251,9 +283,8 @@
+         return SDL_Unsupported();
+     }
+     if (style != r->style) {
+-        // Slot 0 is player 1 or the console in handheld mode (padInitialize in SWITCH_JoystickInit).
+         const HidNpadIdType id = style == HidNpadStyleTag_NpadHandheld ? HidNpadIdType_Handheld
+-                                                                       : (HidNpadIdType)(HidNpadIdType_No1 + slot);
++                                                                       : (HidNpadIdType)(HidNpadIdType_No1 + slot - 1);
+         r->style = 0;
+         if (R_FAILED(hidInitializeVibrationDevices(r->handles, count, id, (HidNpadStyleTag)style))) {
+             return SDL_SetError("hidInitializeVibrationDevices failed");
+@@ -280,6 +311,20 @@
+     return true;
+ }
+ 
++static bool SWITCH_JoystickRumble(SDL_Joystick *joystick, Uint16 low_frequency_rumble, Uint16 high_frequency_rumble)
++{
++    if (!joystick->hwdata) {
++        return SDL_Unsupported();
++    }
++    bool done = false;
++    for (int i = 0; i < NX_SRCS; ++i) {
++        if (g_mask[joystick->hwdata->slot] & (1u << i)) {
++            done |= SWITCH_RumbleSource(i, low_frequency_rumble, high_frequency_rumble);
++        }
++    }
++    return done;
++}
++
+ static bool SWITCH_JoystickRumbleTriggers(SDL_Joystick *joystick, Uint16 left_rumble, Uint16 right_rumble)
+ {
+     return SDL_Unsupported();
+@@ -310,34 +355,55 @@
+     return (Sint16)v;
+ }
+ 
++static HidAnalogStickState SWITCH_FurtherStick(HidAnalogStickState a, HidAnalogStickState b)
++{
++    return (Sint64)a.x * a.x + (Sint64)a.y * a.y >= (Sint64)b.x * b.x + (Sint64)b.y * b.y ? a : b;
++}
++
+ static void SWITCH_JoystickUpdate(SDL_Joystick *joystick)
+ {
+     if (!joystick->hwdata) {
+         return;
+     }
+ 
+-    const int slot = joystick->hwdata->slot;
+-    PadState *pad = &g_pads[slot];
+     Uint64 timestamp = SDL_GetTicksNS();
+-
+-    padUpdate(pad);
+-    if (!padIsConnected(pad)) {
+-        return;
+-    }
+-
+-    u64 held = padGetButtons(pad);
+-    // A single Joy-Con held sideways exposes SL/SR as its only shoulder buttons.
+-    // Fold them into L/R so it can shield/grab without a manual remap. Pro, dual
+-    // and GameCube pads never set the single-Joy-Con SL/SR bits, so they are
+-    // untouched.
+-    if (padGetStyleSet(pad) & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight)) {
+-        if (held & (HidNpadButton_LeftSL | HidNpadButton_RightSL)) {
+-            held |= HidNpadButton_L;
++    u64 held = 0;
++    HidAnalogStickState l = { 0 }, r = { 0 };
++    int gc_l = 0, gc_r = 0;
++    bool has_gc_triggers = false, connected = false;
++    for (int i = 0; i < NX_SRCS; ++i) {
++        PadState *pad = &g_pads[i];
++        if (!(g_mask[joystick->hwdata->slot] & (1u << i))) {
++            continue;
++        }
++        padUpdate(pad);
++        if (!padIsConnected(pad)) {
++            continue;
+         }
+-        if (held & (HidNpadButton_LeftSR | HidNpadButton_RightSR)) {
+-            held |= HidNpadButton_R;
++        connected = true;
++        u64 b = padGetButtons(pad);
++        const u32 styles = padGetStyleSet(pad);
++        // A single Joy-Con held sideways exposes SL/SR as its only shoulder buttons: they are L and R.
++        if (styles & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight)) {
++            if (b & (HidNpadButton_LeftSL | HidNpadButton_RightSL)) {
++                b |= HidNpadButton_L;
++            }
++            if (b & (HidNpadButton_LeftSR | HidNpadButton_RightSR)) {
++                b |= HidNpadButton_R;
++            }
++        }
++        held |= b;
++        l = SWITCH_FurtherStick(l, padGetStickPos(pad, 0));
++        r = SWITCH_FurtherStick(r, padGetStickPos(pad, 1));
++        if (styles & HidNpadStyleTag_NpadGc) {
++            has_gc_triggers = true;
++            gc_l = SDL_max(gc_l, (int)padGetGcTriggerPos(pad, 0));
++            gc_r = SDL_max(gc_r, (int)padGetGcTriggerPos(pad, 1));
+         }
+     }
++    if (!connected) {
++        return;
++    }
+     u64 changed = held ^ joystick->hwdata->previous_buttons;
+     if (changed) {
+         for (int i = 0; i < NB_BUTTONS; i++) {
+@@ -349,18 +415,13 @@
+     }
+     joystick->hwdata->previous_buttons = held;
+ 
+-    HidAnalogStickState l = padGetStickPos(pad, 0);
+-    HidAnalogStickState r = padGetStickPos(pad, 1);
+     SDL_SendJoystickAxis(timestamp, joystick, 0, clamp_axis(l.x));
+     SDL_SendJoystickAxis(timestamp, joystick, 1, clamp_axis(-l.y));
+     SDL_SendJoystickAxis(timestamp, joystick, 2, clamp_axis(r.x));
+     SDL_SendJoystickAxis(timestamp, joystick, 3, clamp_axis(-r.y));
+ 
+-    const bool has_gc_triggers = (padGetStyleSet(pad) & HidNpadStyleTag_NpadGc) != 0;
+-    const int trigger_l = has_gc_triggers ? ((int)padGetGcTriggerPos(pad, 0) * 2 - 32768)
+-                                          : ((held & HidNpadButton_ZL) ? 32767 : -32768);
+-    const int trigger_r = has_gc_triggers ? ((int)padGetGcTriggerPos(pad, 1) * 2 - 32768)
+-                                          : ((held & HidNpadButton_ZR) ? 32767 : -32768);
++    const int trigger_l = (has_gc_triggers && !(held & HidNpadButton_ZL)) ? gc_l * 2 - 32768 : ((held & HidNpadButton_ZL) ? 32767 : -32768);
++    const int trigger_r = (has_gc_triggers && !(held & HidNpadButton_ZR)) ? gc_r * 2 - 32768 : ((held & HidNpadButton_ZR) ? 32767 : -32768);
+     SDL_SendJoystickAxis(timestamp, joystick, 4, clamp_axis(trigger_l));
+     SDL_SendJoystickAxis(timestamp, joystick, 5, clamp_axis(trigger_r));
+ }

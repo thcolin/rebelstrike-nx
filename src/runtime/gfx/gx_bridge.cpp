@@ -29,6 +29,7 @@
 #include <SDL3/SDL_video.h>
 #include <xxhash.h>
 #include <dolphin/gx/GXAurora.h>
+#include <dolphin/vi.h>
 #include <dolphin/gx/GXCommandList.h>
 
 #include <algorithm>
@@ -4187,6 +4188,15 @@ void requestFrameDump() {
 
 void markSessionClean() { sessionClean(); }
 
+#if defined(__SWITCH__)
+void setHudAnchoring(bool on) {  // (menu.cpp's, on the desktop)
+    static bool last = false;
+    if (on == last) return;
+    bridgeDrain();
+    AuroraSetHudAnchoring(last = on);
+}
+#endif
+
 void setMenuTiling(bool on) {
     if (on == s_menuTiling) return;
     bridgeDrain();  // RL-NX (9.53): hle_game.cpp calls this on the game thread; the tile state is the worker's
@@ -5294,7 +5304,8 @@ void vblank() {
                    s_gpRawWant.load(std::memory_order_relaxed) >= 0 || s_cpLagWant.load(std::memory_order_relaxed) >= 0 ||
                    s_avWant.load(std::memory_order_relaxed) >= 0;
 #if defined(__SWITCH__)
-    pending = pending || s_hdWant.load(std::memory_order_relaxed) >= 0 || s_hdLimitWant.load(std::memory_order_relaxed) >= 0;
+    pending = pending || s_hdWant.load(std::memory_order_relaxed) >= 0 || s_hdLimitWant.load(std::memory_order_relaxed) >= 0 ||
+              s_pictureChanged.load(std::memory_order_relaxed);
 #endif
     const bool lite = s_asyncVblank && s_workerUp && s_async.load(std::memory_order_relaxed) && !pending && !menuOpen();
     if (!lite) bridgeDrain(RLPM_DRAIN_VBLANK);
@@ -5342,6 +5353,10 @@ bool gpRawOn() {
     return want >= 0 ? want != 0 : gxGpRaw();
 }
 #if defined(__SWITCH__)
+void setWidescreen(bool on) { s_wide.store(on, std::memory_order_relaxed); s_pictureChanged.store(true, std::memory_order_relaxed); }
+bool widescreenOn() { return s_wide.load(std::memory_order_relaxed); }
+void setPicture720(bool on) { s_720.store(on, std::memory_order_relaxed); s_pictureChanged.store(true, std::memory_order_relaxed); }
+bool picture720On() { return s_720.load(std::memory_order_relaxed); }
 // RL-NX (Stage 12): the - menu's HD TEXTURES and HD TEX 2048 rows, applied at the next vblank
 void setHdTextures(bool on) { s_hdWant.store(on ? 1 : 0, std::memory_order_relaxed); }
 bool hdTexturesOn() {

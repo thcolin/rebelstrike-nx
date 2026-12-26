@@ -1894,7 +1894,7 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
                 if (!g_summPass) g_sdaSites += k;
             }
     }
-    o += "void " + name + "(Ctx& c) {\n";
+    o += std::string(f.insns.size() > 20000 ? "RT_HUGE_FN " : "") + "void " + name + "(Ctx& c) {\n";
     o += fmt("    if (g_trace) [[unlikely]] traceEnter(c, %s);\n", hex(f.entry).c_str());
     // RL-NX (PERF_PLAN 0b-ii): the oracle probe point - only in a RL_NX_ORACLE build, so shipped code carries
     // no call at all (oracle.cpp runs the interpreter and this body from identical bytes and compares them).

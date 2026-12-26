@@ -47,6 +47,10 @@ void setCpLag(bool on);  // RL-NX (Stage 11): CP LAG - with GP RAW, CP register 
 bool cpLagOn();
 void setHdTextures(bool on);  // RL-NX (Stage 12): HD TEXTURES - Dolphin-format packs from sdmc:/switch/RogueLeader-NX/mods/hd
 bool hdTexturesOn();
+void setWidescreen(bool on);  // WIDESCREEN: true 16:9, or 4:3 with bars (gx_bridge.cpp pictureApply)
+bool widescreenOn();
+void setPicture720(bool on);  // 720P PICTURE: the game drawn at 720 lines, or its own 480
+bool picture720On();
 }
 namespace rt::input {
 bool rumbleOn();  // RL-NX (2026-11-27): RUMBLE / INVERT FLIGHT rows (input.cpp)
@@ -102,8 +106,8 @@ namespace rt::gfx {
 
 // RL-NX (2026-11-27): two tabs. Game (FRAME RATE, HD TEXTURES) always; Debug (everything else) only with R2_DEBUG_MENU=1
 // (config/settings.cfg), as SFA-NX's debug_menu=1. HD TEX 2048 is gone (the 2048 limit keeps its default, R2_HD_LIMIT=0 in settings.cfg lifts it).
-enum Row { kFrameRate = 0, kStatsLog, kProfiler, kPerfLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw, kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kHdTextures, kAsyncVblank, kDspFast, kInvertFlight, kRumble, kGameLog, kRowCount, kUpdate = kRowCount };  // kUpdate is an action row (rlUpdater*), not a switch: no s_on / pref
-constexpr int kGameRows[] = {kFrameRate, kInvertFlight, kRumble, kHdTextures, kGameLog, kUpdate};
+enum Row { kFrameRate = 0, kStatsLog, kProfiler, kPerfLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw, kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kHdTextures, kAsyncVblank, kDspFast, kInvertFlight, kRumble, kGameLog, kWide, k720, kRowCount, kUpdate = kRowCount };  // kUpdate is an action row (rlUpdater*), not a switch: no s_on / pref
+constexpr int kGameRows[] = {kWide, k720, kFrameRate, kInvertFlight, kRumble, kHdTextures, kGameLog, kUpdate};
 constexpr int kDebugRows[] = {kStatsLog, kProfiler, kPerfLog, kGpuTiming, kGxThread, kGpThread, kAudioThread, kFastPipe, kGpRaw,
                               kFrameOverlap, kNativeMtx, kVmCensus, kNativeMovie, kCpLag, kAsyncVblank, kDspFast};
 constexpr int kGameN = int(sizeof kGameRows / sizeof kGameRows[0]), kDebugN = int(sizeof kDebugRows / sizeof kDebugRows[0]);
@@ -147,6 +151,8 @@ void syncRows() {
     s_on[kInvertFlight].store(rt::input::invertFlightOn(), std::memory_order_relaxed);  // RL-NX (2026-11-27)
     s_on[kRumble].store(rt::input::rumbleOn(), std::memory_order_relaxed);
     s_on[kGameLog].store(rl_log_extra_on != 0, std::memory_order_relaxed);
+    s_on[kWide].store(widescreenOn(), std::memory_order_relaxed);
+    s_on[k720].store(picture720On(), std::memory_order_relaxed);
 }
 
 // RL-NX: saved rows. Every switch of a row writes all rows into config/settings.cfg (the file also holds any other R2_* lines, kept as written),
@@ -155,7 +161,7 @@ void syncRows() {
 // Delete it to go back to the defaults. PROFILER has no plain form without a time limit
 // (R2_PROFILE=<seconds>), so it is saved as R2_PROFILER and switched on from boot by menuApplyBootPrefs.
 constexpr const char* kPrefKeys[kRowCount] = {"R2_FPS", "R2_STATS", "R2_PROFILER", "R2_PERFLOG", "R2_GPU_TIMING",
-                                              "R2_BRIDGE_THREAD", "R2_GP_THREAD", "R2_AUDIO_THREAD", "R2_FAST_PIPE", "R2_GP_RAW", "R2_FRAME_OVERLAP", "R2_NATIVE_MTX", "R2_VM_CENSUS", "R2_NATIVE_MOVIE", "R2_CP_LAG", "R2_HD_TEXTURES", "R2_ASYNC_VBLANK", "R2_DSP_FAST", "R2_INVERT_FLIGHT", "R2_RUMBLE", "R2_GAME_LOG"};  // RL-NX (2026-11-27): R2_HD_LIMIT row removed (an old menu.cfg line is ignored)
+                                              "R2_BRIDGE_THREAD", "R2_GP_THREAD", "R2_AUDIO_THREAD", "R2_FAST_PIPE", "R2_GP_RAW", "R2_FRAME_OVERLAP", "R2_NATIVE_MTX", "R2_VM_CENSUS", "R2_NATIVE_MOVIE", "R2_CP_LAG", "R2_HD_TEXTURES", "R2_ASYNC_VBLANK", "R2_DSP_FAST", "R2_INVERT_FLIGHT", "R2_RUMBLE", "R2_GAME_LOG", "R2_WIDESCREEN", "R2_720P"};  // RL-NX (2026-11-27): R2_HD_LIMIT row removed (an old menu.cfg line is ignored)
 constexpr const char* kPrefDir = RL_NX_SD_ROOT "/config";
 constexpr const char* kPrefPath = RL_NX_SD_ROOT "/config/settings.cfg";  // RL-NX (2026-11-27): was menu.cfg; boot.cfg is gone, this is the only options file
 constexpr const char* kPrefTmp = RL_NX_SD_ROOT "/config/settings.cfg.tmp";
@@ -218,12 +224,14 @@ void apply(int row, bool on) {
     case kInvertFlight: rt::input::setInvertFlight(on); break;   // RL-NX (2026-11-27): at once
     case kRumble: rt::input::setRumbleOn(on); break;             // RL-NX (2026-11-27): at once (off also stops a running rumble)
     case kGameLog: rl_log_set_extra(on ? 1 : 0); break;          // RL-NX (2026-11-27): extra detail in logs/log.txt for bug reports
+    case kWide: setWidescreen(on); break;                     // at the next vblank
+    case k720: setPicture720(on); break;
     case kDspFast: rt::musyxSetFast(on); break;               // RL-NX (audit 2026-11-27): at the next DSP list
     default: return;
     }
     s_on[row].store(on, std::memory_order_relaxed);
     savePrefs();  // RL-NX: remembered for the next boot (config/settings.cfg)
-    static const char* const kLogNames[kRowCount] = {"frame rate", "stats lines", "profiler", "perf log", "gpu timing", "gx thread", "gp thread", "audio thread", "fast pipe", "gp raw", "frame overlap", "native mtx", "vm census", "native movie", "cp lag", "hd textures", "async vblank", "dsp fast", "invert flight", "rumble", "game logging"};  // RL-NX (Stage 12)  // RL-NX (Stage 11)  // RL-NX (Stage 10)  // RL-NX (Stage 9)  // RL-NX (Stage 7)  // RL-NX (Stage 6); cpu boost removed
+    static const char* const kLogNames[kRowCount] = {"frame rate", "stats lines", "profiler", "perf log", "gpu timing", "gx thread", "gp thread", "audio thread", "fast pipe", "gp raw", "frame overlap", "native mtx", "vm census", "native movie", "cp lag", "hd textures", "async vblank", "dsp fast", "invert flight", "rumble", "game logging", "widescreen", "720p picture"};  // RL-NX (Stage 12)  // RL-NX (Stage 11)  // RL-NX (Stage 10)  // RL-NX (Stage 9)  // RL-NX (Stage 7)  // RL-NX (Stage 6); cpu boost removed
     rt::logf("menu", "perf: %s %s", kLogNames[row], on ? "on" : "off");
 }
 
@@ -328,6 +336,8 @@ void menuApplyBootPrefs() {
     rt::logf("opts", "native mtx: %s (R2_NATIVE_MTX / - menu NATIVE MTX)", rt::nativeMtxOn() ? "on" : "off");
     if (const char* e = getenv("R2_VM_CENSUS"); e && *e == '1') rt::vmCensusSet(true);
     // RL-NX (2026-11-27): the Game rows. RUMBLE is on unless R2_RUMBLE=0; INVERT FLIGHT and GAME LOGGING are off unless =1
+    if (const char* e = getenv("R2_WIDESCREEN"); e && *e == '0') setWidescreen(false);
+    if (const char* e = getenv("R2_720P"); e && *e == '0') setPicture720(false);
     if (const char* e = getenv("R2_RUMBLE"); e && *e == '0') rt::input::setRumbleOn(false);
     if (const char* e = getenv("R2_INVERT_FLIGHT"); e && *e && *e != '0') rt::input::setInvertFlight(true);
     if (const char* e = getenv("R2_GAME_LOG"); e && *e && *e != '0') rl_log_set_extra(1);
@@ -354,7 +364,7 @@ extern "C" bool rl_nx_menu_draw() {
     static const float kBg[4] = {0.02f, 0.04f, 0.09f, 1.0f};
     static const float kBgRow[4] = {0.10f, 0.16f, 0.30f, 1.0f};
     static const float kLine[4] = {0.30f, 0.42f, 0.70f, 1.0f};
-    static const char* const kNames[kRowCount] = {"FRAME RATE", "STATS LOG", "PROFILER", "PERF LOG", "GPU TIMING", "GX THREAD", "GP THREAD", "AUDIO THREAD", "FAST PIPE", "GP RAW", "FRAME OVERLAP", "NATIVE MTX", "VM CENSUS", "NATIVE MOVIE", "CP LAG", "HD TEXTURES", "ASYNC VBLANK", "DSP FAST", "INVERT FLIGHT", "RUMBLE", "GAME LOGGING"};
+    static const char* const kNames[kRowCount] = {"FRAME RATE", "STATS LOG", "PROFILER", "PERF LOG", "GPU TIMING", "GX THREAD", "GP THREAD", "AUDIO THREAD", "FAST PIPE", "GP RAW", "FRAME OVERLAP", "NATIVE MTX", "VM CENSUS", "NATIVE MOVIE", "CP LAG", "HD TEXTURES", "ASYNC VBLANK", "DSP FAST", "INVERT FLIGHT", "RUMBLE", "GAME LOGGING", "WIDESCREEN", "720P PICTURE"};
 
     const bool debug = s_debug.load(std::memory_order_relaxed);
     const int tab = debug ? s_tab.load(std::memory_order_relaxed) : 0;

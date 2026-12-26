@@ -27,6 +27,11 @@
 #include "runtime.h"
 #include "settings.h"
 
+#if defined(__SWITCH__)
+extern "C" int SWITCH_PlayerOfJoystick(SDL_JoystickID id);  // SDL's Switch driver, as patched
+extern "C" void SWITCH_SetPlayers(int ports);
+#endif
+
 namespace rt {
 u16 g_injectButtons = 0;  // (runtime.h)
 }
@@ -266,6 +271,27 @@ void followActiveController() {  // JoystickAccess held
     SDL_free(ids);
     s_active = std::move(now);
 }
+
+#if defined(__SWITCH__)
+// Each port has its player's controller (switch/patches/sdl-dusklight-players.patch says who that is), and none when
+// the player has none: Aurora's automatic assignment would hand port 1 to player 2's controller.
+void portsFollowPlayers() {  // JoystickAccess held
+    aurora::input::SourceId want[PAD_CHANMAX] = {};
+    int n = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&n);
+    for (int i = 0; ids && i < n; i++)
+        if (const int p = SWITCH_PlayerOfJoystick(ids[i]); p >= 0 && p < PAD_CHANMAX) want[p] = aurora::input::source_for_gamepad(ids[i]);
+    SDL_free(ids);
+    for (u32 p = 0; p < PAD_CHANMAX; p++) {
+        using aurora::pad::PortAssignment;
+        if (aurora::pad::port_controller(p) == want[p] &&
+            aurora::pad::port_preference(p).state == (want[p] ? PortAssignment::Controller : PortAssignment::None)) continue;
+        if (want[p]) aurora::pad::set_port_controller(p, want[p]);
+        else aurora::pad::clear_port(p);
+        logf("input", "player %u: %s", p + 1, want[p] ? "a controller" : "no controller");
+    }
+}
+#endif
 
 bool s_port1PlayStation = false;  // port 1's controller is a PlayStation one (button prompts)
 
@@ -774,7 +800,11 @@ void poll() {
     if (!s_pads) {
         for (auto& e : st) e.err = PAD_ERR_NO_CONTROLLER;
     } else if (JoystickAccess joy; joy) {
+#if defined(__SWITCH__)
+        portsFollowPlayers();
+#else
         followActiveController();
+#endif
         logPort1();
         setUpControllers();
         PADRead(st);

@@ -29,6 +29,13 @@ using s16 = int16_t;
 using s32 = int32_t;
 using s64 = int64_t;
 
+// Rebel Strike has one function of 155,000 lines of C++, half an hour of compiling: test builds leave it unoptimized
+#if defined(R2_HUGE_FN_O0)
+#define RT_HUGE_FN __attribute__((optnone, noinline))
+#else
+#define RT_HUGE_FN
+#endif
+
 #if defined(__SWITCH__)
 #define RT_HIDDEN __attribute__((visibility("hidden")))
 #else

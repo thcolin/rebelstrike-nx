@@ -138,6 +138,9 @@ endif()
 set(R2_GEN_OPT "-O2" CACHE STRING "optimization level of the generated code (Linux)")
 add_library(r2game STATIC ${GEN_SOURCES})
 set_target_properties(r2game PROPERTIES JOB_POOL_COMPILE r2gen)
+if(R2_GEN_OPT STREQUAL "-O1")
+    target_compile_definitions(r2game PRIVATE R2_HUGE_FN_O0)
+endif()
 target_compile_definitions(r2game PRIVATE ${R2_DEFS})  # (the generated code needs no R2_GAME_DEFS)
 target_include_directories(r2game PUBLIC src/runtime "${GEN_DIR}")
 if(MSVC)
@@ -205,7 +208,6 @@ set(R2_RUNTIME_SOURCES
     src/runtime/interp.cpp
     src/runtime/profiler.cpp
     src/runtime/perfmon.cpp  # RL-NX: PERF LOG counters (perfmon.h)
-    src/runtime/oracle.cpp
     src/runtime/audio.cpp
     src/runtime/hle_musyx.cpp
     src/common/disc_image.cpp

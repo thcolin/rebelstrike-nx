@@ -393,6 +393,13 @@ void memLoadState(state::Reader& r) {
 
 void vmCensusFrame() {}  // (the census counts memory_switch.cpp's slow paths)
 
+// oracle.cpp's, which works on the Switch's memory layout
+bool g_oracleIo = false, g_oracleTaint = false;
+u64 g_oracleTb = 0;
+void oracleSafepoint() {}
+void oracleAbandon() {}
+bool oracleCode(u32, u32&) { return false; }
+
 }  // namespace rt
 
 #endif  // !defined(__SWITCH__)  (RL-NX: see memory_switch.cpp)

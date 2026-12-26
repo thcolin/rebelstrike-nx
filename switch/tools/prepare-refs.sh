@@ -78,5 +78,11 @@ if [ ! -f ref/SDL-dusklight/.rlnx-patched ]; then
   done
   touch ref/SDL-dusklight/.rlnx-patched
 fi
+if [ ! -f ref/SDL-dusklight/.players-patched ]; then
+  cp switch/include/nx_slots.h ref/SDL-dusklight/src/joystick/switch/
+  ( cd ref/SDL-dusklight && git apply "$ROOT/switch/patches/sdl-dusklight-players.patch" )
+  echo "   applied sdl-dusklight-players.patch"
+  touch ref/SDL-dusklight/.players-patched
+fi
 
 echo "== refs ready: ref/dawn ref/SDL-dusklight"
