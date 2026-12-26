@@ -29,7 +29,7 @@ def texts(directory):
         yield ftl.read_text(encoding="utf-8", errors="replace").strip()
 
 parts = [
-    "Red Two\n" + (root / "LICENSE").read_text(encoding="utf-8").strip(),
+    "Red Two\n" + (root / "LICENSE.red_three").read_text(encoding="utf-8").strip(),
     "Red Two includes the following software. Their licenses follow.",
 ]
 entries = [("Aurora", root / "extern" / "aurora"), ("rcheevos", root / "extern" / "rcheevos")]
