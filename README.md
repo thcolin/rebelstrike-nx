@@ -1,187 +1,246 @@
-# Red Three
+<div align="center">
 
-<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+# rebelstrike-nx
 
-Red Three runs **Star Wars: Rogue Squadron III – Rebel Strike** (GameCube, USA) natively on PC.
-It's a static recompilation: when you build it, the game's machine code is translated from your
-own disc into C++ and compiled into a Windows or Linux program.
+**Star Wars Rogue Squadron III: Rebel Strike (GameCube, 2003) running natively on the Nintendo Switch.**
 
-It isn't an emulator. This repository contains no game code or data; that all comes from your
-disc at build time.
+The game's own code, translated from PowerPC to C++ ahead of time and compiled for the Switch.
+No CPU is emulated; the GameCube's system, sound and graphics are rebuilt around that code.
 
-**Downloads:** Windows (zip) and Linux / Steam Deck (AppImage) builds are on the
-[Releases](../../releases) page. They contain the game's code in recompiled form, but none of its
-data: you still need your own disc image. Start the program and choose it the first time.
-[RecompLauncher](https://recomplauncher.com) can also install it, check your disc image, and keep
-it up to date.
+![Switch](https://img.shields.io/badge/Nintendo%20Switch-homebrew-E60012?logo=nintendoswitch&logoColor=white)
+![deko3d](https://img.shields.io/badge/graphics-deko3d-5586A4)
+![Status](https://img.shields.io/badge/status-early%2C%20playable-yellow)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
-It's a fork of **[Red Two](https://github.com/gminustwo/red_two)**, which does the same for
-Rogue Leader.
+<img src="docs/images/yavin.webp" alt="An X-wing flying towards the temple on Yavin, at 50 frames per second" width="640">
+
+[Status](#status) · [Performance](#performance) · [Build it](#build-it) · [Install](#install-on-the-switch) · [Controls](#controls) · [Settings](#settings) · [Credits](#credits)
+
+</div>
+
+> [!IMPORTANT]
+> **No game data is included, and no ready-made `.nro` either.** An `.nro` holds code made from the game, so you
+> build it from your own GameCube disc. Please don't ask for game files or built files in the issues.
+
+| Choosing a mission | The X-wing | Over Ralltiir |
+|:---:|:---:|:---:|
+| ![Mission selection screen, in French](docs/images/mission-select.webp) | ![The X-wing in its hangar](docs/images/x-wing.webp) | ![Flying over the plains of Ralltiir](docs/images/ralltiir.webp) |
+
+All pictures are captures from the console, frame counter included.
+
+Looking for the game before this one, Rogue Leader? digdat0's
+[RogueLeaderNX](https://github.com/digdat0/RogueLeaderNX) runs it on the Switch, and this port is built on its Switch code.
 
 ## Status
 
-Playable from start to finish, with small QoL improvements to the original. The game boots, plays its cinematics with
-sound, saves to a memory card, and runs missions at 60 fps, including two-player co-op.
+| | |
+|---|---|
+| Title, menus, movies | ✅ |
+| Revenge of the Empire, the first mission | ✅ played to its end on the console |
+| Six more missions: training on Tatooine, the Death Star rescue, Relics of Geonosis, Defenders of Ralltiir, Extraction from Ralltiir, Hoth | ✅ each run on the console for a minute or more by a script |
+| The other missions | ❔ not tried on the console |
+| Saves: create, load after a restart | ✅ |
+| Text and voices in French | ✅ |
+| Text in German, Spanish or Italian | ❔ the texts are on the disc and the setting exists, nobody has tried it |
+| Sound | 🟡 heard on the console, with cuts in the slow battles. On 26 December their cause was fixed and the decoder of the music and voices replaced; a program found its output identical to the old one's, nobody has listened to it yet |
+| Co-op and versus | ❔ not tried |
+| Docked mode | ❔ not tried. The port always gives the Switch a 720p picture |
 
-- **Widescreen** works (16:9 tested most), with the game drawing and culling the whole wide
-  view. HUD pieces move to the screen's corners, targeting reticles stay on their targets and HUD
-  flashes stay on their HUD pieces.
-- **Hold B** for a second to skip a cutscene or movie, also ones the game itself won't let you
-  skip yet, including the opening.
-- **Two-player split screen** (co-op and versus) in widescreen.
-- **Cheats tab**: every Rebel Strike passcode as an on/off switch, kept in the game's save as if
-  entered in Options > Passcodes; they can be set in the launcher before the game starts.
-- **High resolution** up to 4K, with anti-aliasing and anisotropic filtering.
+Known problems:
 
-Known problems (details in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)):
+- **The picture is stretched.** The game draws in 4:3 and the port fills the Switch's 16:9 screen with it.
+- The game draws at the GameCube's own resolution, 640x480, and the port enlarges that to 720p, so edges look jagged.
+- Defenders of Ralltiir drops to about 20 fps for some fifteen seconds at the height of the battle.
+- The first visit to a mission can run at 10 to 25 fps while the Switch compiles its shaders. They are kept on the SD
+  card, so the next visits are not affected. A [shader pack](#4-optional-the-shader-pack) makes part of them ahead.
+- The first start after copying large files to the SD card takes much longer than the next ones.
 
-- A few spots may still show gaps or flicker at the screen's edges on wide screens (the opening
-  behind Vader, a wall in Extraction from Ralltiir's opening, Dagobah's left edge).
-- On very wide screens, patches of distant ground can be missing (Yavin's lake at 21:9, the edge of
-  the versus Death Star map), and flying low over Yavin's river can cut a band out of the far
-  hillside.
-- Deception at Destrillion: engine glows can float beside the landing ships, and the sky can show
-  rings of the scene.
-- Versus: a stormtrooper's targeting-computer highlight can lie on the ground beside him (Walker
-  Rampage); Vader's TIE can glow for a second at the start of a dogfight if player 2 opens the
-  targeting computer at once; an orange panel can show on the AT-ST cockpit's left wall.
-- In two-player split screen, the Naboo starfighter's cockpit view looks too wide.
-- The red damage arc on foot sometimes points the wrong way.
-- The AT-ST's shots don't always land in the center of its aiming reticle.
-- Frame rates above 60 are turned off for now.
+This port starts from Red Three, a desktop port, and may share its own problems: they are in
+[docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
 
-## What you need
+## Performance
 
-- Your own copy of Rebel Strike, USA version (`GLRE64`), as `.iso`, `.gcm`, `.rvz` or `.wia`.
-  This repository contains no game code or data.
-- Python 3.
-- **Windows:** Visual Studio 2022 Build Tools with the C++ workload and its Clang tools, CMake
-  3.25 or newer, Ninja.
-- **Linux:** clang, lld, CMake 3.25 or newer, Ninja, and SDL3's build dependencies.
+Measured on a Switch in handheld mode on 26 December 2026, with the shaders of these missions already compiled and the
+game started from the HOME menu.
+[sys-clk](https://github.com/retronx-team/sys-clk), a tool that sets the console's clocks, was at CPU 1785 MHz; the port
+itself asks for GPU 460 MHz. **At the console's stock CPU clock the game has not been measured**, and is certainly slower.
 
-## Building
+| Scene | Average fps |
+|---|---|
+| Training on Tatooine, Death Star rescue | 60 |
+| Relics of Geonosis | 57 to 60 |
+| Extraction from Ralltiir | 46 |
+| Revenge of the Empire, the first thirty seconds of flight | 42 |
+| Revenge of the Empire, the rest | 44 to 57 |
+| Defenders of Ralltiir | 40, with the drop described above |
+| Hoth, on foot | 40, never under 30 |
 
-1. Get the code:
+One thread sets the pace: the one that turns the GameCube's graphics commands into the Switch's.
+
+## Build it
+
+You need:
+
+- your **American** GameCube disc of Rebel Strike as an image: `.iso`, `.gcm`, `.rvz` or `.wia`. Its ID is `GLRE64`,
+  which the Dolphin emulator shows in the game's properties. The European and Japanese discs do not work;
+- Docker, on Linux or macOS, with 10 GB of free space besides the disc image. The build has only been tested on a Mac
+  with an Apple processor.
+
+### 1. The tools
+
+```sh
+git clone https://github.com/thcolin/rebelstrike-nx.git && cd rebelstrike-nx
+git submodule update --init extern/aurora
+
+docker build -t rebelstrike-nx switch/docker
+run() { docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:$PWD" -w "$PWD" rebelstrike-nx "$@"; }
+
+run bash switch/tools/prepare-refs.sh    # downloads Dawn and SDL, and patches them
+run bash switch/build-dawn.sh            # the shader translator
+run bash switch/build-sdl.sh             # sound and controllers
+```
+
+`run` lasts as long as the terminal: define it again in a new one.
+
+### 2. Translate the game to C++, into `build-switch/gen/`
+
+```sh
+cp /path/to/your/disc.rvz game.rvz
+run bash switch/tools/gen-game.sh game.rvz
+```
+
+For an `.iso`, `.gcm` or `.wia`, write that extension instead of `.rvz` on both lines.
+
+### 3. Compile it for the Switch
+
+```sh
+run env RL_NX_DEKO=1 bash switch/build.sh
+```
+
+The result is `build-switch/sdcard/switch/RebelStrike-NX/RebelStrike-NX.nro`. The build runs 8 jobs at once; if the
+compiler is killed for lack of memory, run it with 4: `run env RL_NX_DEKO=1 bash switch/build.sh 4`.
+
+### 4. Optional: the shader pack
+
+The Switch compiles a shader, a small program for its GPU, the first time a scene needs it. That slows the first visit
+to each mission. The pack holds shaders compiled ahead, on your computer. It needs the list of shaders that comes with
+Red Three: take `RedThree-windows-x64.zip` from
+[its release 0.3.2](https://github.com/TypingTurtle/red_three/releases/tag/v0.3.2), and extract
+`initial_pipeline_cache.db` from it into the repository's folder. Then, after step 3:
+
+```sh
+run python3 switch/builder/make-shaderpack.py pack initial_pipeline_cache.db
+```
+
+This writes `pack/initial_dksh_cache.bin`, to copy to `sdmc:/switch/RebelStrike-NX/cache/deko/` on the SD card; create
+that folder if the game has not been started yet. The pack holds about 3,200 shaders, not every one of every mission: the
+Switch compiles the others when it meets them.
+
+## Install on the Switch
+
+You need custom firmware ([Atmosphère](https://github.com/Atmosphere-NX/Atmosphere)).
+
+1. Copy the `.nro` to the SD card, and your disc image beside it. The image can have any name, as long as it is the only
+   one there. The port creates the other folders at its first start:
 
    ```
-   git clone --recursive https://github.com/TypingTurtle/red_three
-   cd red_three
+   sdmc:/switch/RebelStrike-NX/
+   ├── RebelStrike-NX.nro
+   ├── game.rvz                      your disc
+   ├── cache/deko/
+   │   └── initial_dksh_cache.bin    the shader pack, if you built it
+   ├── config/settings.cfg           optional, see below
+   ├── saves/                        the memory card
+   └── logs/log.txt                  the log of the last run
    ```
 
-2. Extract the code Rebel Strike keeps inside its data files (the cinematics run it). Without
-   this step those parts run slowly and the sound breaks up:
+2. Add the game to the HOME menu with a **forwarder**: a small program that starts a homebrew as if it were a game, with
+   all the console's memory and four processor cores. [Sphaira](https://github.com/NaGaa95/sphaira), a homebrew,
+   can do it: select `RebelStrike-NX` in its list of homebrew, open the options and choose to install a forwarder. This has
+   not been tried with this port, which was tested with a forwarder made on a computer.
+3. Start the game from the HOME menu.
 
-   ```
-   python tools/extract_resource_code.py "<path to your disc image>" ../rescode
-   ```
+Without a forwarder, open the Homebrew Menu by holding **R** while starting any game, and start the port from there. It
+then gets three cores and runs slower. From the Album there is not enough memory.
 
-3. Build. Use the full path to the `rescode` folder from step 2.
+## Controls
 
-   Windows (PowerShell):
+| GameCube | Switch |
+|---|---|
+| A, B, X, Y | A, B, X, Y |
+| Control stick, C stick | left stick, right stick |
+| L, R | ZL, ZR |
+| Z | R |
+| D-pad, Start | D-pad, + |
 
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Disc "<path to your disc image>" -BuildDir build\rs -CMakeArgs "-DR2_GAME=GLRE64 -DR2_EXTRA_CODE=<full path to rescode>"
-   ```
+**−** opens the port's own menu over the game, and closes it. Up and down move, A switches a row:
 
-   If you also have a newer Visual Studio installed, add
-   `-VsPath "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"`.
+| Row | Effect |
+|---|---|
+| FRAME RATE | shows the frame counter, on by default |
+| INVERT FLIGHT | swaps up and down on the stick while flying |
+| RUMBLE | vibration, on by default |
+| GAME LOGGING | writes more in the log |
+| HD TEXTURES | texture packs, as in RogueLeaderNX. Not tried with this game |
+| UPDATE | does nothing here: this port publishes no ready-made version |
 
-   Linux:
+## Settings
 
-   ```bash
-   tools/build_linux.sh --disc "<path to your disc image>" --build-dir build/rs -DR2_GAME=GLRE64 -DR2_EXTRA_CODE=<full path to rescode>
-   ```
+The menu writes `config/settings.cfg`, one `NAME=VALUE` a line. You can add lines of your own, the port keeps them:
 
-   The first build takes 30 minutes or more. Later builds only rebuild what changed.
+| Line | Effect |
+|---|---|
+| `R2_LANGUAGE=fr` | text and voices in French. `de`, `es` and `it` are for the text only, the disc has no voices for them |
+| `R2_SET=skip_logos=1` | no logos at the start |
 
-4. Run `build\rs\red_three.exe` (Windows) or `build/rs/red_three` (Linux). The launcher asks for
-   your disc image the first time.
+If something breaks, copy `logs/log.txt` **before starting the game again**, since each start replaces it, and open an
+[issue](../../issues) with it.
 
-The C++ a build generates from your disc goes into `build/`. Don't commit or share it.
+## How it works
 
-Without `-DR2_GAME=GLRE64` you get Red Two for Rogue Leader instead.
+1. The recompiler in `src/recompiler/` reads the game's program and writes its functions as C++ (`build-switch/gen/`,
+   never committed). `config/GLRE64/` tells it where the functions are and which ones to replace.
+2. The runtime in `src/runtime/` stands in for the GameCube: memory, disc, memory card, sound, controllers, and the
+   command stream of its graphics chip.
+3. [Aurora](https://github.com/encounter/aurora) turns those graphics commands into modern ones, and `switch/deko/` runs
+   them on the Switch's GPU through deko3d.
+4. `switch/src/` is what is specific to Horizon, the Switch's system: start-up, threads, disc reads, menu, log.
 
-### Steam Deck
+Steps 1 and 2 come from [Red Three](https://github.com/TypingTurtle/red_three), the desktop port of the same disc, and the
+Switch parts from [RogueLeaderNX](https://github.com/digdat0/RogueLeaderNX). This repository joins the two for Rebel Strike
+and makes the result fast enough. The largest gains: the game's virtual memory kept in one block instead of looked up
+page by page, its busiest functions and its sound decoder rewritten by hand, and the work spread over the console's four
+cores.
 
-The Deck runs the Linux build, packed into a single AppImage file. Build it on a Linux PC, or on
-Windows inside WSL2 with Ubuntu 24.04 (the Deck needs SteamOS 3.6 or newer):
+| Path | What |
+|---|---|
+| `src/runtime/hle_hot.cpp` | the game's busiest functions, rewritten with the Switch processor's vector instructions (NEON) |
+| `src/runtime/vorbis_native.cpp` | the decoder of the music and voices |
+| `switch/tools/hot_test.sh`, `vorbis_test.py`, `vm_flat_test.cpp` | check that the rewritten parts give what the game's own code gives |
+| `switch/tools/gen-diff.sh` | runs two translations of the game against each other |
+| `switch/tools/prof_report.py` | reads the console's sampling profiler (`R2_PROFILE=<seconds>`) |
 
-1. Build and pack it in one step (it installs the packages it needs, so it asks for your
-   password once):
+In [docs/DEBUGGING.md](docs/DEBUGGING.md), the sections "On the Switch" and "Performance on the Switch" are about this
+port; the rest is Red Three's own notes. The desktop version is not maintained here: use Red Three, whose README is in
+[docs/RED_THREE_README.md](docs/RED_THREE_README.md).
 
-   ```bash
-   tools/steamdeck_build.sh "<path to your disc image>"
-   ```
+## Credits
 
-   This makes `RedThree-x86_64.AppImage` next to your disc image. The steps it runs are in the
-   script if you'd rather do them by hand.
-2. Copy the AppImage and your disc image into the same folder on the Deck (or the disc image into
-   `~/Emulation/roms/gc`), make the AppImage executable, and add it to Steam as a non-Steam game.
-
-Settings, saves and logs are in `~/.local/share/Red Three/` on the Deck. A ready-made AppImage is
-on the [Releases](../../releases) page if you'd rather not build it.
-
-## Playing
-
-Settings are in the launcher and in the in-game menu (F1).
-
-- **Controllers:** Xbox and PlayStation controllers and most others work. On an Xbox controller
-  the face buttons match by letter (Xbox B is GameCube B). Buttons can be remapped on the
-  Controls page.
-- **Keyboard:** WASD or the arrow keys fly, Space is A, Left Shift is B, E is X, Q is Y, R is Z,
-  1 and 2 are the L and R triggers, Enter is Start, T/F/G/H are the D-pad and I/J/K/L the C-stick.
-- **Co-op and versus:** plug in a second controller and it plays player 2. To use the keyboard
-  for player 2 instead, set Controls → Multiplayer → Player 2 to "Keyboard"; one controller and
-  a keyboard is then enough for two players.
-- **Graphics:** internal resolution, anti-aliasing and anisotropic filtering are on the Display
-  page. HD texture packs in Dolphin's format load from the Mods page.
-- **Stick response:** Controls → Stick response. "GameCube" is the game's own curve, as on a
-  GameCube or in Dolphin; "Smooth" and "Linear" are gentler near the center.
-- **Sound:** set to stereo with the game's surround mixed in by default. The game's own Sound
-  Settings (Mono / Stereo / Pro Logic II) still apply on top.
-- **Keys:** F1 menu, F11 or Alt+Enter fullscreen, F5 save state, F8 load state, F6/F7 change
-  save slot, F10 saves the next two frames' graphics commands and pictures to the logs folder
-  (for bug reports). On a controller, hold Back and click the right stick for the same capture.
-
-## Reporting a problem
-
-Open an issue with:
-
-- what happened, and where in the game
-- a screenshot if it's a graphics problem
-- the session log from that run: `user\logs` next to `red_three.exe` on Windows,
-  `~/.local/share/Red Three/logs` on Linux
+- [Red Three](https://github.com/TypingTurtle/red_three) by TypingTurtle, the desktop port of Rebel Strike, and
+  [Red Two](https://github.com/gminustwo/red_two) by gminustwo, the recompiler and the runtime it comes from.
+- [RogueLeaderNX](https://github.com/digdat0/RogueLeaderNX) by digdat0, the Switch port of Red Two: its Switch code is the
+  base of this one.
+- [Aurora](https://github.com/encounter/aurora) by encounter, for the graphics.
+- [SwitchWaker](https://github.com/centollOS/SwitchWaker), [KartPadNX](https://github.com/KawaiiBunga/KartPadNX) and
+  [Melee-NX](https://github.com/KawaiiBunga/Melee-NX), where the deko3d renderer comes from.
+- [devkitPro](https://devkitpro.org) for the compiler and libnx, and fincs for
+  [deko3d](https://github.com/devkitPro/deko3d) and its shader compiler.
 
 ## Legal
 
-Red Three is released under the [MIT License](LICENSE). It covers this
-repository's own code only, not the game's code that a build (and the downloads) contain in
-recompiled form.
+This is an unofficial fan project, not affiliated with Lucasfilm, Disney, Factor 5 or Nintendo. Star Wars, Rebel Strike and
+their characters belong to their owners. The repository holds no game file and no code generated from the game.
 
-This repository contains no code or assets from the game. Star Wars, Rogue Leader and Rebel
-Strike are trademarks of Lucasfilm Ltd.; GameCube is a trademark of Nintendo. This project isn't
-affiliated with or endorsed by them.
-
-## Credit
-
-A lot of this was built on Red Two's work, by [gminustwo](https://github.com/gminustwo) and
-contributors: the recompiler, the runtime, graphics, audio, input, menus and launcher. Red Three
-adds what Rebel Strike needs on top of that. Every commit before `354ae8b` is Red Two's history.
-Fixes taken from other projects after the fork are marked with an asterisk (\*) in the release
-notes and listed under [Borrowed fixes](#borrowed-fixes).
-
-Red Two's [MIT license](LICENSE) applies unchanged. Its original README is in
-[docs/RED_TWO_README.md](docs/RED_TWO_README.md). Red Three isn't affiliated with Red Two's
-authors, so please report Red Three problems here, not to them.
-
-## Borrowed fixes
-
-Taken from other projects after Red Three forked, with thanks:
-
-- \* **[Red Two](https://github.com/gminustwo/red_two)** (gminustwo, rengar-91948):
-  - ARAM is 16 MiB, as on a GameCube; the SDK's size check no longer misreads it (Red Two issue
-    #57, commit `e80431a`; the same rule as Dolphin's).
-  - Renderer: texture matrices loaded at any row (`1dc6989`), unknown blend logic ops drawn as a
-    copy instead of stopping (`db4d14f`), and ripple offsets in stages that sample no texture
-    (water reflections, Red Two issue #60, `d88b057`).
-
+The whole is under the [GPL-3.0](LICENSE), because RogueLeaderNX's Switch code is. What comes from Red Two and Red Three
+keeps [its MIT license](LICENSE.red_three), and the renderer [its own](switch/licenses). [THIRD_PARTY.md](THIRD_PARTY.md)
+lists everything that goes into the `.nro`.

@@ -1,7 +1,7 @@
 # Debugging Red Three (Rebel Strike)
 
 Notes for finding the cause of a bug: where the evidence is, how to read it, and the game
-structures that keep coming up. The agents in `.claude/agents/` point here.
+structures that keep coming up.
 
 ## Headless runs
 
@@ -26,7 +26,7 @@ structures that keep coming up. The agents in `.claude/agents/` point here.
 - Frame dumps: `gx_frame_<n>.png` is the game's picture as rendered, `_screen.png` the same
   stretched as the screen shows it, `_efb<i>.png` each whole EFB read back, `.txt` every command.
 
-## On the Switch (rogue-squadron-nx)
+## On the Switch
 
 - Scripted input: `R2_INPUT` (`src/runtime/input.cpp:55`) in `config/settings.cfg` injects presses into
   the game itself; sys-botbase's virtual controller does not reach it. Times count polls, so they follow
