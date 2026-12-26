@@ -1,4 +1,4 @@
-# RL-NX: Rogue Leader on Nintendo Switch.  Built by switch/build.sh (see switch/README.md).
+# RL-NX: Rogue Leader on Nintendo Switch.  Built by switch/build.sh (see README.md, "Build it").
 #
 # Order of bring-up (docs/SWITCH_PORT.md §E): this file starts with the HEADLESS milestone —
 # the guest CPU, guest memory (the 256 MiB arena), disc, audio and input alive, Aurora running its

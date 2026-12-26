@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build RL-NX.nro (Rogue Leader on Switch).   switch/build.sh [jobs]
 # Prerequisites (once): switch/tools/prepare-refs.sh, switch/build-dawn.sh and switch/build-sdl.sh
-# (see switch/README.md).
+# (see README.md, "Build it").
 # Each run re-stages Aurora (extern/aurora + the platform patches that apply to it + the deko3d
 # seams) into build-switch/aurora-deko, then configures and builds build-switch/.
 # Output: build-switch/RL-NX.nro, copied with its .elf to debug/RL-NX-HHMM.elf.

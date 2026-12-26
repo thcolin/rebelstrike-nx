@@ -3,6 +3,7 @@
 *.iso
 *.gcm
 *.ciso
+*.wia
 *.dol
 orig/
 # Build output and generated (recompiled) code
@@ -46,7 +47,10 @@ smoke-logs/
 syms.tmp
 /boot.cfg
 build-switch-*/
-# Switch build: links to a shared Dawn/SDL build (switch/README.md)
+# Switch build: links to a shared Dawn/SDL build
 /ref
 /build-switch-dawn
 /build-switch-sdl
+# the shader pack and the list it is made from (README.md)
+/pack/
+*pipeline_cache.db

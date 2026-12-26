@@ -1,6 +1,6 @@
 # Initial cache (cmake -C) for the static Null-backend Dawn the NRO links, used by switch/build-dawn.sh.
 # Dawn keeps the WebGPU objects, Tint translates WGSL to GLSL for uam, switch/deko draws. Dawn pin:
-# encounter/dawn 80ee0043 (switch/README.md). Only the Null backend and the Tint parts the renderer needs
+# encounter/dawn 80ee0043 (switch/tools/prepare-refs.sh). Only the Null backend and the Tint parts the renderer needs
 # are built; every other backend, tool and test is off.
 set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 set(DAWN_BUILD_MONOLITHIC_LIBRARY STATIC CACHE STRING "" FORCE)

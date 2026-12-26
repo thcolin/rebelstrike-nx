@@ -1,4 +1,4 @@
-SFA-NX (applied once to ref/SDL-dusklight, see switch/README.md): the Switch audio backend's PlayDevice
+SFA-NX (applied once to ref/SDL-dusklight, by switch/tools/prepare-refs.sh): the Switch audio backend's PlayDevice
 queued a buffer and then waited in audrenWaitFrame under the device lock until it played (forever if the
 voice had stopped), which blocked the game and audio threads. It now queues, restarts a stopped voice and
 returns.

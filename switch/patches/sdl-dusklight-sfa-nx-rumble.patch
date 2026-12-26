@@ -1,4 +1,4 @@
-SFA-NX (applied once to ref/SDL-dusklight after sdl-dusklight-sfa-nx-shoulders.patch, see switch/README.md):
+SFA-NX (applied once to ref/SDL-dusklight after sdl-dusklight-sfa-nx-shoulders.patch, by switch/tools/prepare-refs.sh):
 HD rumble for handheld, Joy-Cons and the Pro Controller (libnx hidSendVibrationValues), and the
 SDL_SWITCH_RUMBLE hint the minus menu sets to 0 to silence it (switch/src/switch_menu.cpp).
 

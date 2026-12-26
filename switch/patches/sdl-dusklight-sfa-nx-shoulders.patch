@@ -1,4 +1,4 @@
-SFA-NX (applied once to ref/SDL-dusklight, see switch/README.md): L/R are reported as the shoulder buttons
+SFA-NX (applied once to ref/SDL-dusklight, by switch/tools/prepare-refs.sh): L/R are reported as the shoulder buttons
 and ZL/ZR as the analog triggers, so the default mapping matches the GameCube layout.
 
 --- a/src/joystick/switch/SDL_sysjoystick.c

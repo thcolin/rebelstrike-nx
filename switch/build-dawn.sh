@@ -2,7 +2,7 @@
 # Build Dawn (Null backend + Tint GLSL writer, WGSL reader/inspector) for Switch with devkitA64 GCC.
 #   switch/build-dawn.sh [jobs]
 # Needs ref/dawn at encounter/dawn 80ee0043 with switch/patches/dawn-* applied and
-# switch/builder/prepare-deko.py run (see switch/README.md). Output: build-switch-dawn/.
+# switch/builder/prepare-deko.py run (switch/tools/prepare-refs.sh does both). Output: build-switch-dawn/.
 set -e
 cd "$(dirname "$0")/.."
 JOBS="${1:-8}"

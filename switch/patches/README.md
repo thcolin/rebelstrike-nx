@@ -9,14 +9,14 @@ Most of this folder came over from Melee-NX together with the renderer. SFA-NX a
 | `aurora-switch-io-atomic.patch` | `switch/build.sh` (every staging) | Settings writes survive Horizon's non-overwriting rename |
 | `aurora-switch-card.patch` | `switch/build.sh` | Save (memory card) error details; delete works without overwriting rename |
 | `aurora-switch-fcvt.patch` | `switch/build.sh` | Float-to-u8 casts in texture setup wrap like on GameCube |
-| `dawn-switch-libnx.patch`, `dawn-switch-surface.patch`, `dawn-abseil-switch.patch` | once, by hand (switch/README.md) | Dawn on libnx (see the Dawn table below) |
-| `sdl-dusklight-switch.patch`, `sdl-dusklight-melee-nx.patch` | once, by hand | SDL's Switch backends (see the SDL tables below) |
-| `sdl-dusklight-sfa-nx.patch` | once, by hand | Audio PlayDevice no longer blocks under the device lock |
-| `sdl-dusklight-sfa-nx-shoulders.patch` | once, by hand | L/R as shoulders, ZL/ZR as triggers |
-| `sdl-dusklight-sfa-nx-rumble.patch` | once, by hand | Controller rumble (HD rumble) and the menu's Rumble switch |
+| `dawn-switch-libnx.patch`, `dawn-switch-surface.patch`, `dawn-abseil-switch.patch` | once, by `switch/tools/prepare-refs.sh` | Dawn on libnx (see the Dawn table below) |
+| `sdl-dusklight-switch.patch`, `sdl-dusklight-melee-nx.patch` | once, by `switch/tools/prepare-refs.sh` | SDL's Switch backends (see the SDL tables below) |
+| `sdl-dusklight-sfa-nx.patch` | once, by `switch/tools/prepare-refs.sh` | Audio PlayDevice no longer blocks under the device lock |
+| `sdl-dusklight-sfa-nx-shoulders.patch` | once, by `switch/tools/prepare-refs.sh` | L/R as shoulders, ZL/ZR as triggers |
+| `sdl-dusklight-sfa-nx-rumble.patch` | once, by `switch/tools/prepare-refs.sh` | Controller rumble (HD rumble) and the menu's Rumble switch |
 | `tracy-switch-platform.patch` | `switch/cmake/Graphics.cmake`, if Tracy is fetched | Switch guards for Tracy |
 
-`dawn-switch-renderdoc.patch` is applied by hand as one edit (switch/README.md). Each SFA-NX patch starts
+`dawn-switch-renderdoc.patch` is applied as one edit by `switch/tools/prepare-refs.sh`. Each SFA-NX patch starts
 with a short description, which `patch` and `git apply` skip. The other Aurora and all Melee patches below
 were written for Melee-NX's older Aurora and its game; they are kept for reference only. The rest of this
 file is Melee-NX's catalog as it was.
