@@ -9,6 +9,7 @@
 #include <mutex>
 
 #include <absl/container/flat_hash_map.h>
+#include <switch.h>  // svcSleepThread
 
 extern "C" int sfaSwitchMenuIniValue(const char* key, int def) __attribute__((weak));
 
@@ -37,21 +38,36 @@ using swdk::dklog;
 
 namespace {
 
-// Every lookup and update is a short map operation, so a plain mutex: on devkitPro newlib a
-// shared_mutex is a pthread rwlock whose every unlock broadcasts a condition variable (a kernel
-// call), and draws looked objects up several times each.
+// Every lookup and update is one short map operation (about 50 ns), made several times per draw by the FIFO thread
+// and the render worker, which run at the same time on two cores. A std::mutex sent the one that came second through
+// two kernel calls: 8 ms of a Yavin frame on the FIFO thread, 6.5 ms on the render worker. So a spin lock, one per map.
+// It sleeps after a while: the holder may be preempted by a thread of the waiter's own core.
+struct alignas(64) SpinLock {
+    std::atomic<bool> held{false};
+    void lock() {
+        for (uint32_t n = 1; held.load(std::memory_order_relaxed) || held.exchange(true, std::memory_order_acquire); n++) {
+            if (n % 256) asm volatile("yield");
+            else svcSleepThread(20000);
+        }
+    }
+    void unlock() { held.store(false, std::memory_order_release); }
+};
+using SpinGuard = std::lock_guard<SpinLock>;
+
 // SFA-NX: open-addressing maps (absl, as Aurora uses) instead of std::unordered_map. Each unordered_map insert
 // allocated a node (one per bind group, created per draw batch, and per view) and each lookup did a modulo
-// and a pointer chase while holding g_mutex, which the FIFO thread and the render worker share. A flat map
-// stores the entry in its slot array: no allocation per object, shorter time under the lock. Values are
-// shadow pointers, so a rehash moves only the pointers; no iterator is kept past its lock.
-template <class T> using ShadowMap = absl::flat_hash_map<const void*, T*>;
-std::mutex g_mutex;
+// and a pointer chase while holding the lock. A flat map stores the entry in its slot array: no allocation per
+// object, shorter time under the lock. Values are shadow pointers, so a rehash moves only the pointers; no iterator
+// is kept past its lock.
+template <class T> struct ShadowMap {
+    SpinLock lock;
+    absl::flat_hash_map<const void*, T*> map;
+};
 ShadowMap<Tex> g_textures;
 ShadowMap<View> g_views;
 ShadowMap<Samp> g_samplers;
 ShadowMap<BindGroup> g_bindGroups;
-ObjectStats g_stats;  // under g_mutex
+ObjectStats g_stats;  // each count under the lock of the map it is about
 
 // descriptor slots of released views, retired by the render worker
 std::mutex g_slotMutex;
@@ -63,11 +79,11 @@ bool g_compression = false;
 bool g_depthCompression = false;
 
 // The shadow for a Dawn handle, or null.
-template <class T> T* find(ShadowMap<T>& map, const void* h) {
+template <class T> T* find(ShadowMap<T>& shadows, const void* h) {
     if (!h) return nullptr;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = map.find(h);
-    return it == map.end() ? nullptr : it->second;
+    SpinGuard lock(shadows.lock);
+    auto it = shadows.map.find(h);
+    return it == shadows.map.end() ? nullptr : it->second;
 }
 
 // WebGPU to deko3d conversions: label text, view swizzle, sampler wrap mode.
@@ -129,12 +145,12 @@ void destroy(BindGroup* g) {
 }
 
 // Drops one reference; at zero the shadow leaves its map and the caller destroys it (true).
-template <class T> bool drop(ShadowMap<T>& map, T* obj, uint64_t ObjectStats::*alive) {
+template <class T> bool drop(ShadowMap<T>& shadows, T* obj, uint64_t ObjectStats::*alive) {
     if (obj->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return false;
     {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        auto it = map.find(obj->handle);
-        if (it != map.end() && it->second == obj) map.erase(it);
+        SpinGuard lock(shadows.lock);
+        auto it = shadows.map.find(obj->handle);
+        if (it != shadows.map.end() && it->second == obj) shadows.map.erase(it);
         g_stats.*alive -= 1;
     }
     return true;
@@ -144,7 +160,7 @@ template <class T> bool drop(ShadowMap<T>& map, T* obj, uint64_t ObjectStats::*a
 void release_tex(Tex* t) {
     if (drop(g_textures, t, &ObjectStats::textures)) {
         {
-            std::lock_guard<std::mutex> lock(g_mutex);
+            SpinGuard lock(g_textures.lock);
             if (t->valid) g_stats.imageBytes -= t->mem.size;
         }
         destroy(t);
@@ -207,7 +223,7 @@ Tex* make_texture(WGPUTexture handle, const WGPUTextureDescriptor& d) {
     t->blockH = f.blockH;
     t->blockBytes = f.blockBytes;
     if (f.format == DkImageFormat_None) {
-        std::lock_guard<std::mutex> lock(g_mutex);
+        SpinGuard lock(g_textures.lock);
         if (g_stats.unknownFormats++ < 16)
             dklog("textures: WebGPU format 0x%X (%s, %ux%u) has no deko3d format: not drawn", unsigned(d.format),
                   t->label.c_str(), t->width, t->height);
@@ -408,7 +424,7 @@ DkImageView level_view(Tex* t, uint32_t level) {
 
 // Counts of live objects and image memory, for the statistics lines.
 ObjectStats object_stats() {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    SpinGuard textures(g_textures.lock), views(g_views.lock), samplers(g_samplers.lock), groups(g_bindGroups.lock);
     return g_stats;
 }
 
@@ -425,8 +441,8 @@ WGPUTexture __wrap_wgpuDeviceCreateTexture(WGPUDevice device, WGPUTextureDescrip
     WGPUTexture t = __real_wgpuDeviceCreateTexture(device, descriptor);
     if (t && descriptor && R.device) {
         Tex* shadow = make_texture(t, *descriptor);
-        std::lock_guard<std::mutex> lock(g_mutex);
-        auto [it, inserted] = g_textures.emplace(t, shadow);
+        SpinGuard lock(g_textures.lock);
+        auto [it, inserted] = g_textures.map.emplace(t, shadow);
         if (!inserted) it->second = shadow;  // (a stale entry: Dawn reused the address)
         g_stats.textures++;
         g_stats.texturesCreated++;
@@ -437,7 +453,7 @@ WGPUTexture __wrap_wgpuDeviceCreateTexture(WGPUDevice device, WGPUTextureDescrip
 
 void __wrap_wgpuTextureAddRef(WGPUTexture texture) {
     // SFA-NX: no API lock. The caller owns a reference, so neither the shadow nor Dawn's object can be freed
-    // meanwhile; find() takes g_mutex and both counts are atomic. (The FIFO thread waited here for the render
+    // meanwhile; find() takes the map's lock and both counts are atomic. (The FIFO thread waited here for the render
     // worker, which holds the API lock while it records.)
     if (Tex* t = find(g_textures, texture)) t->refs.fetch_add(1, std::memory_order_relaxed);
     __real_wgpuTextureAddRef(texture);
@@ -497,15 +513,15 @@ WGPUTextureView __wrap_wgpuTextureCreateView(WGPUTexture texture, WGPUTextureVie
             view->view.swizzle[3] = swizzle_of(s->swizzle.a, DkImageSwizzle_Alpha);
         }
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_views[v] = view;
+    SpinGuard lock(g_views.lock);
+    g_views.map[v] = view;
     g_stats.views++;
     return v;
 }
 
 void __wrap_wgpuTextureViewAddRef(WGPUTextureView view) {
     // SFA-NX: no API lock. The caller owns a reference, so neither the shadow nor Dawn's object can be freed
-    // meanwhile; find() takes g_mutex and both counts are atomic. (The FIFO thread waited here for the render
+    // meanwhile; find() takes the map's lock and both counts are atomic. (The FIFO thread waited here for the render
     // worker, which holds the API lock while it records.)
     if (View* v = find(g_views, view)) v->refs.fetch_add(1, std::memory_order_relaxed);
     __real_wgpuTextureViewAddRef(view);
@@ -555,15 +571,15 @@ WGPUSampler __wrap_wgpuDeviceCreateSampler(WGPUDevice device, WGPUSamplerDescrip
         k.compareOp = DkCompareOp(DkCompareOp_Never + (int(sd.compare) - int(WGPUCompareFunction_Never)));
     }
     samp->key = fnv_bytes(&k, sizeof k);
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_samplers[s] = samp;
+    SpinGuard lock(g_samplers.lock);
+    g_samplers.map[s] = samp;
     g_stats.samplers++;
     return s;
 }
 
 void __wrap_wgpuSamplerAddRef(WGPUSampler sampler) {
     // SFA-NX: no API lock. The caller owns a reference, so neither the shadow nor Dawn's object can be freed
-    // meanwhile; find() takes g_mutex and both counts are atomic. (The FIFO thread waited here for the render
+    // meanwhile; find() takes the map's lock and both counts are atomic. (The FIFO thread waited here for the render
     // worker, which holds the API lock while it records.)
     if (Samp* s = find(g_samplers, sampler)) s->refs.fetch_add(1, std::memory_order_relaxed);
     __real_wgpuSamplerAddRef(sampler);
@@ -601,8 +617,8 @@ WGPUBindGroup __wrap_wgpuDeviceCreateBindGroup(WGPUDevice device, WGPUBindGroupD
         if (entry.sampler) entry.sampler->refs.fetch_add(1, std::memory_order_relaxed);
         group->entries.push_back(entry);
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_bindGroups[g] = group;
+    SpinGuard lock(g_bindGroups.lock);
+    g_bindGroups.map[g] = group;
     g_stats.bindGroups++;
     return g;
 }
