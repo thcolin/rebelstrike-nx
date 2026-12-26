@@ -58,3 +58,20 @@ hle     VMLockPage
 hle     VMUnlockPage
 hle     VMStorePage
 hle     VMFreePage
+
+# Native forms of the hottest leaf routines (src/runtime/hle_hot.cpp, R2_NATIVE_HOT=0 runs the translated ones).
+# "abi": they store the same registers as the translated body, so callers keep its summary.
+hle     8003FA74
+abi     8003FA74
+hle     8003FB34
+abi     8003FB34
+hle     8003FDD0
+abi     8003FDD0
+hle     8003F6F4
+abi     8003F6F4
+hle     8003F804
+abi     8003F804
+hle     8003F8B4
+abi     8003F8B4
+hle     8003F934
+abi     8003F934

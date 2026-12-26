@@ -34,6 +34,7 @@ void gxPiWrite(u32 off, u32 v);
 void gxResetGatherPipe();  // WPAR write
 void gxFlushGatherPipe();  // PPCSync: drain a partly filled gather buffer
 void gxGatherRefresh();    // RL-NX (9.53): re-decide whether ctx.h's inline gather pipe may run (oracle, R2_DRAW_CALLER)
+void gxGatherBulk(const u8* p, u32 n);  // Red Three: n bytes at once (hle_hot.cpp)
 void gxSetFastPipe(bool on);  // RL-NX (Stage 4): the - menu's FAST PIPE row (ctx.h wr32P, g_gpLimitP)
 bool gxFastPipe();
 void gxDrawCallerLog(u64 frame);  // RL-NX: R2_DRAW_CALLER, who wrote the draw commands since the last call

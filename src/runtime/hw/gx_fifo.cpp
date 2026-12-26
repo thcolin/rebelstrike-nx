@@ -715,15 +715,16 @@ u8 (&s_gp)[64] = s_gpBuf;
 inline u32 gpLen() { return u32(g_gpCur - s_gp); }
 inline void gpSetLen(u32 n) { g_gpCur = s_gp + n; }
 
-void burst() {
+// 32 bytes to the CPU FIFO; true when the GP is linked to it and has to look (burst)
+bool burstStore(const u8* src) {
     const u32 wp = s_piWp & 0x03FFFFE0;
     u8* dst = physPtr(wp, 32);
     if (!dst || !s_piEnd) {
         static int n = 0;
         if (n++ < 8) logf("gx", "gather pipe burst lost: no CPU FIFO (base %08X end %08X wp %08X)", s_piBase, s_piEnd, s_piWp);
-        return;
+        return false;
     }
-    memcpy(dst, s_gp, 32);
+    memcpy(dst, src, 32);
     u32 nwp = wp + 32;
     u32 wrap = s_piWp & 0x20000000u;
     if (nwp >= s_piEnd + 32) {  // past the end of the buffer: wrap
@@ -731,12 +732,15 @@ void burst() {
         wrap ^= 0x20000000u;
     }
     s_piWp = nwp | wrap;
-    if (s_cpCr & CR_LINK) {  // linked: each burst also advances the GP's write pointer
-        s_cpWp += 32;
-        if (s_cpWp >= s_cpEnd + 32) s_cpWp = s_cpBase;
-        cpRun();
-        cpUpdateIrq();  // watermarks (cpRun returns early while reading is off)
-    }
+    if (!(s_cpCr & CR_LINK)) return false;
+    s_cpWp += 32;  // linked: each burst also advances the GP's write pointer
+    if (s_cpWp >= s_cpEnd + 32) s_cpWp = s_cpBase;
+    return true;
+}
+void burst() {
+    if (!burstStore(s_gp)) return;
+    cpRun();
+    cpUpdateIrq();  // watermarks (cpRun returns early while reading is off)
 }
 }  // namespace
 
@@ -778,6 +782,31 @@ void gxGatherBurst() {
     burst();
     const u32 rest = gpLen() - 32;
     if (rest) memcpy(s_gp, s_gp + 32, rest);
+    gpSetLen(rest);
+}
+
+// Red Three: n bytes through the pipe at once, for the natives that write whole vertices (hle_hot.cpp): the bursts
+// they fill go to the FIFO together and the GP looks once. The same bytes and pointers as n separate writes
+// (switch/tools/hot_test.cpp).
+void gxGatherBulk(const u8* p, u32 n) {
+    const u32 len = gpLen();
+    if (len + n < 32) {
+        memcpy(s_gp + len, p, n);
+        gpSetLen(len + n);
+        return;
+    }
+    const u32 bursts = (len + n) / 32;
+    memcpy(s_gp + len, p, 32 - len);
+    p += 32 - len;
+    bool linked = burstStore(s_gp);
+    for (u32 i = 1; i < bursts; i++, p += 32) linked = burstStore(p);
+    s_stats.bytes += 32 * bursts;
+    if (linked) {
+        cpRun();
+        cpUpdateIrq();
+    }
+    const u32 rest = (len + n) % 32;
+    memcpy(s_gp, p, rest);
     gpSetLen(rest);
 }
 
