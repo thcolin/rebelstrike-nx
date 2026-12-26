@@ -2673,6 +2673,74 @@ void widenedAspectsInOrder() {
     for (u32 i = 0; i < count; i++) fifo::write_f32(list[i]);
 }
 
+// The lines of the picture being drawn, for Aurora's letterbox factor (patch 0112): the ones the
+// game's camera was built for (hle_game_glre64.cpp: the VI's, or while the VI is off for a mode
+// switch, those its camera's aspect tells), sent in order with the draws at the start of each
+// game frame and again when a camera says otherwise in the middle of one. Aurora took them from
+// the last display copy instead, a frame late at each cut to or from a 304-line cinematic: the
+// first frame at the new height was drawn for the old one (the top half of the first 450-line
+// frame after a cinematic squeezed to 63%). The XFB's own height still decides the presentation;
+// a frame whose copies come out at another height than it was drawn for is not presented (the
+// guards at the display copies). R2_LB_FROM_COPY=1: from the copies, as before.
+#if defined(R2_GAME_GLRE64)
+constexpr bool kPictureLines = true;
+#else
+constexpr bool kPictureLines = false;  // (Rebel Strike's camera hooks give them)
+#endif
+std::atomic<u32> s_cameraLines{0};      // notePictureLines: the lines the last camera was built for
+std::atomic<u32> s_cameraLinesGen{0};   // bumped by each note
+u32 s_cameraLinesSeen = 0;              // the generation the draws have followed
+u32 s_sentPictureLines = ~0u;           // the last value sent to Aurora
+bool s_pictureFrameStart = true;        // the next draw starts a game frame
+// what this game frame's draws were drawn for, in the letterbox factor's terms (pictureClass)
+u32 s_frameClass = ~0u;
+bool s_frameMixed = false;
+const bool& lbFromCopy() {
+    static const bool off = !kPictureLines || envFlag("R2_LB_FROM_COPY");
+    return off;
+}
+// Lines as the letterbox factor sees them: 0 for a full picture (no factor; Aurora: 85% of 480 or
+// more), the lines of a letterboxed one, ~0 when not known (Aurora used the copy's).
+u32 pictureClass(u32 lines) { return lines == 0 ? ~0u : lines >= 408 ? 0 : lines; }
+
+void sendPictureLines(u32 lines, bool frameStart) {
+    if (lines != s_sentPictureLines) {
+        if (s_copyLog) logf("gfx", "picture lines for the draws: %u%s (was %d)", lines, frameStart ? "" : " (a camera in the frame)", int(s_sentPictureLines));
+        s_sentPictureLines = lines;
+        aur(GX_AURORA_SET_PICTURE_LINES);
+        fifo::write_u32(lines);
+    }
+    if (frameStart) {
+        s_frameClass = pictureClass(lines);
+        s_frameMixed = false;
+    } else if (pictureClass(lines) != s_frameClass) {
+        s_frameMixed = true;
+    }
+}
+
+void pictureLinesInOrder() {
+    if (lbFromCopy()) return;
+    const u32 gen = s_cameraLinesGen.load(std::memory_order_acquire);
+    if (s_pictureFrameStart) {
+        s_pictureFrameStart = false;
+        // a camera built since the last frame started is this frame's (it read the VI then);
+        // otherwise the VI's lines now. With the VI off and no camera yet (a menu or a loading
+        // screen during a mode switch), not known: Aurora takes the copy's, as before, rather
+        // than a cinematic camera's from frames ago.
+        const bool camera = gen != s_cameraLinesSeen;
+        s_cameraLinesSeen = gen;
+        sendPictureLines(camera ? s_cameraLines.load(std::memory_order_relaxed) : viXfbLines(), true);
+    } else if (gen != s_cameraLinesSeen) {
+        s_cameraLinesSeen = gen;
+        sendPictureLines(s_cameraLines.load(std::memory_order_relaxed), false);
+    }
+}
+
+// The frame that a display copy of `lines` completes was drawn for that height throughout
+bool frameDrawnFor(u32 lines) {
+    return !lbFromCopy() && !s_frameMixed && s_frameClass != ~0u && s_frameClass == pictureClass(lines);
+}
+
 // Rebel Strike's HUD glows (item 41): the on-foot damage-direction arc (white, then red, at
 // the shield ring), the flashes over the ring, the weapon box and the radar's panel are additive
 // quads with the identity orthographic projection, their corners in NDC laid out for 4:3 like
@@ -4359,6 +4427,7 @@ void onCommand(const u8* p, u32 len) {
         projected2D();
         hud2D(op, be16(p + 1));
         widenedAspectsInOrder();
+        pictureLinesInOrder();
         s_fillMovie = moviePlanesDraw(op, be16(p + 1));
         fillScreen();
         prepareArrays(p);
@@ -4621,18 +4690,48 @@ void onCommand(const u8* p, u32 len) {
             // lands at the next retrace), the second into an XFB the VI does not show yet, and
             // only the third completes: ~54,000 draws in one frame (Aurora patch 0018).
             bool completes = shown && (line + h >= lines || (line == 0 && s_topCopied));
+            if (completes) s_pictureFrameStart = true;  // (the game's next frame starts: pictureLinesInOrder)
             // Widescreen fills a letterboxed frame and draws it compensated for the XFB's height,
             // which Aurora learns from the copies: the first frame at a new height (450 -> 304
             // lines at a cut to a cutscene, and back) was drawn for the old one and showed the
             // wrong shape for a frame. That frame is not presented: the next one, drawn for the new
             // height, completes the picture (the previous stays on screen 16 ms longer).
             static u32 s_shownLines = 0;
+            // The same for a picture of two copies (Rebel Strike's 450-line frames: halves of 226
+            // and 224 lines): the height changes at the top copy, which does not complete, so the
+            // check above never saw `changed` and `completes` together and the first full frame
+            // after a cinematic was presented with its top half drawn for 304 lines (squeezed to
+            // 63% of its height: the picture jumped) and its bottom half for 450. Such a frame is
+            // marked at its top copy and not presented at its bottom one: the next frame, both
+            // halves drawn for the new height, is the first shown. (One frame; its copies are made
+            // as usual.) R2_NO_LB_GUARD2=1: as before.
+            // With the picture's lines sent with the draws (pictureLinesInOrder), a frame drawn
+            // for the height its copies have throughout is right as it is and shown; these guards
+            // drop only frames whose copies and VI (camera) disagree.
+            static const bool noGuard2 = envFlag("R2_NO_LB_GUARD2");
+            static bool s_changedAtTop = false;
             if (shown) {
                 const bool changed = s_shownLines && lines != s_shownLines;
                 s_shownLines = lines;
-                if (changed && completes && settings::get().aspect != settings::Aspect::R4_3) {
+                const bool guard = settings::get().aspect != settings::Aspect::R4_3;
+                if (changed && completes && guard && frameDrawnFor(lines)) {
+                    s_changedAtTop = false;
+                    if (s_copyLog) logf("gfx", "picture height %u: drawn for it, presented", lines);
+                } else if (changed && completes && guard) {
                     completes = false;
                     s_topCopied = true;  // (the next copy to the top completes)
+                    s_changedAtTop = false;
+                } else if (changed && line == 0 && guard && !noGuard2) {
+                    s_changedAtTop = true;  // (a picture of several copies: dropped when it completes)
+                    if (s_copyLog) logf("gfx", "picture height %u at its top copy: the frame is not presented", lines);
+                } else if (s_changedAtTop && completes && frameDrawnFor(lines)) {
+                    s_changedAtTop = false;
+                    if (s_copyLog) logf("gfx", "first %u-line picture of two copies: drawn for it, presented", lines);
+                } else if (s_changedAtTop && completes) {
+                    s_changedAtTop = false;
+                    completes = false;
+                    s_topCopied = false;  // (the next frame's top copy starts it; its bottom completes it)
+                    if (s_copyLog) logf("gfx", "first %u-line picture of two copies not presented (drawn partly for the old height)", lines);
                 }
             }
             if (shown && line == 0) s_topCopied = true;
@@ -5311,6 +5410,10 @@ bool replayedBp(u32 reg) {
 }  // namespace
 
 void gpuDrain() { gpSync(); }
+void notePictureLines(u32 lines) {
+    s_cameraLines.store(lines, std::memory_order_relaxed);
+    s_cameraLinesGen.fetch_add(1, std::memory_order_release);
+}
 u32 lastFrameDraws() { return s_lastFrameDraws.load(std::memory_order_relaxed); }
 
 // Before a save state: what the game's texture copies hold, read back into guest memory. They

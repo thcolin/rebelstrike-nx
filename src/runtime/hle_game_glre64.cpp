@@ -321,6 +321,11 @@ void hle_ViewportAspect(Ctx& c) {
     const double display = s_displayAspect.load(std::memory_order_relaxed);
     const double aspect = c.f[1];
     const u32 lines = pictureLines(aspect);
+    // Aurora draws the frame for those lines too (its letterbox factor; gx_bridge.cpp
+    // pictureLinesInOrder). With the VI off, a camera of the 4:3 aspect is a full picture's;
+    // others that tell nothing (a render-to-texture view's) leave them as they were.
+    if (lines) gfx::notePictureLines(lines);
+    else if (std::abs(aspect / (4.0 / 3.0) - 1.0) < 0.01) gfx::notePictureLines(480);
     if (gameCulling || display < 4.0 / 3.0 + 0.01 || !(aspect > 0.5 && aspect < 8.0)) return;
     // The picture's shape as the game draws it: 4:3, or in a letterboxed frame (the 304-line
     // cinematics, the turn-around at a map's edge) 4:3 stretched by 480 / lines, which Aurora
