@@ -159,7 +159,8 @@ def stage(has: Path, out: Path) -> None:
   {{
     const auto source = xfb_present_source();
     frame.dekoPresent = source.texture;
-    frame.dekoPresentWidth = source.size.width;
+    // (as wide as the VI shows it: missions copy 512 of the 640 columns)
+    frame.dekoPresentWidth = uint32_t(source.size.width * (g_xfb.view ? gx::g_gxState.xfbScaleX : 1.f) + 0.5f);
     frame.dekoPresentHeight = source.size.height;
   }}
 #endif

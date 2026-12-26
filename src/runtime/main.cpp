@@ -628,6 +628,9 @@ void dumpThreads() {
 // --- frame hook -------------------------------------------------------------------------
 static u32 s_frames = 0;
 void viFrameHook() {
+    // R2_QUIT_AFTER=<seconds> of the guest's time: a scripted run ends by itself
+    static const double quitAfter = [] { const char* e = getenv("R2_QUIT_AFTER"); return e ? atof(e) : 0.0; }();
+    if (quitAfter > 0 && double(tbNow() - s_t0Tb) / double(kTbClock) >= quitAfter) quitToDesktop();
     static const bool noGfx = envFlag("R2_NO_GFX"), gxLog = envFlag("R2_GX_LOG");
     s_frames++;
     if (noGfx) input::poll();  // otherwise the renderer polls (Aurora pads)

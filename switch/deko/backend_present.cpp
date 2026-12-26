@@ -2,9 +2,15 @@
 // serve the game's CPU depth reads a frame late without stalling the GPU. See
 // backend_internal.h for the whole adapter.
 #include "backend_internal.h"
+#include "present_rect.h"
+
+#include <atomic>
 
 #include "present_fsh_dksh.h"
 #include "present_vsh_dksh.h"
+// 4:3 with bars instead of the whole window (gx_bridge.cpp pictureApply)
+static std::atomic<bool> g_presentBars{false};
+extern "C" void rlPresentBars(bool on) { g_presentBars.store(on, std::memory_order_relaxed); }
 // Presents Aurora's finished frame texture: draws it scaled to the 1280x720 swapchain image with a
 // linear filter (shaders/present_*.glsl) and queues the image for display. Called from Aurora's end of
 // frame on the render worker.
@@ -36,6 +42,8 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
   struct Picture {
     kd::Tex *texture;
     DkShader vs, fs;
+    bool bars;
+    uint32_t width, height;
   };
   static DkShader vs{}, fs{};
   static bool loaded = false;
@@ -45,7 +53,7 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
     if (!loaded)
       swdk::fatal("Cannot load presentation shaders");
   }
-  Picture picture{t, vs, fs};
+  Picture picture{t, vs, fs, g_presentBars.load(std::memory_order_relaxed), width, height};
   swdk::frame_present(
       [](void *data, int stage) {
         if (stage != 1)
@@ -54,7 +62,9 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
         auto &p = *static_cast<Picture *>(data);
         kd::barrier();
         swdk::bind_2d_state(false);
-        swdk::set_view(0, 0, swdk::R.width, swdk::R.height);
+        const PresentRect rect = p.bars ? present_bars_rect(swdk::R.width, swdk::R.height, p.width, p.height)
+                                        : PresentRect{0, 0, swdk::R.width, swdk::R.height};
+        swdk::set_view(rect.x, rect.y, rect.w, rect.h);
         auto v = kd::level_view(p.texture, 0);
         uint32_t slot = swdk::image_slot_alloc();
         swdk::write_image_view_descriptor(slot, v);
@@ -68,6 +78,8 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
         dkCmdBufDraw(swdk::R.cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
         kd::gpu_timing_present();
         swdk::image_slot_free(slot);
+        if (p.bars)
+          swdk::set_view(0, 0, swdk::R.width, swdk::R.height);
         // RL-NX: the frame-rate counter, top middle, over the game's picture. It reads real presents, not
         // the guest's retraces, so it shows what the port is actually managing (11-17 a second in level 1
         // while the guest's own line says 59.9). Same 3x5 text box the boot screen draws, same pass.
@@ -83,7 +95,7 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
         }
         checkpoint.finish(true);
       },
-      &picture, acquired ? &image : nullptr, /*fullWindow=*/true); // one draw over the whole window
+      &picture, acquired ? &image : nullptr, /*fullWindow=*/!picture.bars); // one draw over the whole window, or bars that need the clear
 }
 
 namespace kd {

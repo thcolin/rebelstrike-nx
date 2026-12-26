@@ -7,7 +7,7 @@
 
 namespace rt::settings {
 
-enum class Resolution : int { Window = 0, X1, X2, X3, X4K, Count };  // internal (EFB) resolution
+enum class Resolution : int { Window = 0, X1, X2, X3, X4K, X720, Count };  // internal (EFB) resolution
 // settings.ini keeps the numbers of the old list: 0 4:3, 1 16:9, 2 16:10, 3 21:9, 4 (was 32:9:
 // now 21:9), 5 match the window
 enum class Aspect : int { R4_3 = 0, R16_9, R16_10, R21_9, Window, Count };

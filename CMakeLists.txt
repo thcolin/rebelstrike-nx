@@ -134,6 +134,8 @@ add_custom_command(
     VERBATIM)
 endif()
 
+# R2_GEN_OPT (Linux): -O1 compiles the generated code about fifteen times faster, for test builds
+set(R2_GEN_OPT "-O2" CACHE STRING "optimization level of the generated code (Linux)")
 add_library(r2game STATIC ${GEN_SOURCES})
 set_target_properties(r2game PROPERTIES JOB_POOL_COMPILE r2gen)
 target_compile_definitions(r2game PRIVATE ${R2_DEFS})  # (the generated code needs no R2_GAME_DEFS)
@@ -150,7 +152,7 @@ else()
     # Linux (clang): as for Windows - no stack protector (save states keep host stacks, whose
     # canaries differ per process), no CET (rt_longjmp jumps without the shadow stack), not
     # position-independent (the exe sits at a fixed address)
-    target_compile_options(r2game PRIVATE -O2 -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable
+    target_compile_options(r2game PRIVATE ${R2_GEN_OPT} -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable
         -fno-strict-aliasing -fno-stack-protector -fcf-protection=none -fno-pie)
 endif()
 # R2_ARCH: the x86-64 level the game and runtime code are compiled for. x86-64-v3 (Haswell /

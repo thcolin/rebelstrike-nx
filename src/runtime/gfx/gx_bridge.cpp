@@ -43,6 +43,7 @@
 extern "C" void melee_nx_log_flush(void);  // RL-NX: log_switch.cpp
 extern "C" int rlnxRelaunchRequested(void);   // RL-NX (2026-11-27): updater_switch.cpp
 extern "C" void rlnxRelaunchTeardown(void);  // relaunch_switch.cpp, does not return
+extern "C" void rlPresentBars(bool on);  // switch/deko/backend_present.cpp
 #else
 static void melee_nx_log_flush() {}
 #endif
@@ -776,8 +777,31 @@ void hdStart() {
 }
 #endif
 
+#if defined(__SWITCH__)
+// The picture's shape and size (- menu rows WIDESCREEN and 720P PICTURE; R2_WIDESCREEN, R2_720P). The desktop's
+// menu.cpp does the same from its settings (applyDisplaySettings, menuDraw). 4:3 is shown with bars at the sides.
+std::atomic<bool> s_wide{true}, s_720{true}, s_pictureChanged{true};
+void pictureApply() {
+    if (!s_pictureChanged.exchange(false, std::memory_order_relaxed)) return;
+    const bool wide = s_wide.load(std::memory_order_relaxed), hd = s_720.load(std::memory_order_relaxed);
+    const float aspect = wide ? 16.f / 9.f : 4.f / 3.f;
+    bridgeDrain(RLPM_DRAIN_MENU);
+    settings::get().aspect = wide ? settings::Aspect::R16_9 : settings::Aspect::R4_3;
+    VISetFrameBufferScale(settings::resolutionScale(hd ? settings::Resolution::X720 : settings::Resolution::X1));
+    AuroraSetDisplayAspect(aspect);
+    AuroraSetLetterboxFill(wide);
+    AuroraSetProjectedSprites(true);
+    setGameAspect(aspect);
+    rlPresentBars(!wide);
+    logf("gfx", "picture: %s, %s", wide ? "16:9" : "4:3 with bars", hd ? "720 lines" : "480 lines");
+}
+#endif
+
 // Game thread: apply the menu's request (at a vblank).
 void bridgeApplyWanted() {
+#if defined(__SWITCH__)
+    pictureApply();
+#endif
     // RL-NX (audit 2026-11-27): ASYNC VBLANK - only changes how vblank() waits, so no drain is needed to switch it
     if (const int av = s_avWant.exchange(-1, std::memory_order_relaxed); av >= 0 && bool(av) != s_asyncVblank) {
         s_asyncVblank = av != 0;

@@ -339,6 +339,7 @@ const char* resolutionName(Resolution r) {
     case Resolution::X2: return "960p (2x)";
     case Resolution::X3: return "1440p (3x)";
     case Resolution::X4K: return "2160p (4K)";
+    case Resolution::X720: return "720p (1.5x)";
     default: return "?";
     }
 }
@@ -406,6 +407,7 @@ float resolutionScale(Resolution r) {
     case Resolution::X2: return 2.f;
     case Resolution::X3: return 3.f;
     case Resolution::X4K: return 4.5f;  // 480 * 4.5 = 2160 lines
+    case Resolution::X720: return 1.5f;
     default: return 0.f;
     }
 }
