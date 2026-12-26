@@ -505,6 +505,7 @@ inline u8* stackPtr(u8* M, u32 a) { return M + a; }  // RL-NX (Stage 11): M is t
 #else
 inline u8* stackPtr(u8* M, u32 a) { return kVmFlat ? M + a : M + (a & 0x0FFFFFFFu); }
 #endif
+inline bool inStackN(u32, u32) { return true; }  // Red Three: lmw/stmw from r1 (emit.cpp g_stackAll)
 inline u32 rd8S(u8* M, u32 a) { return *stackPtr(M, a); }
 inline u32 rd16S(u8* M, u32 a) {
     u16 v;
@@ -528,6 +529,8 @@ inline void wr64S(u8* M, u32 a, u64 v) {
     memcpy(stackPtr(M, a), &v, 8);
 }
 #else
+inline bool inStackN(u32 a, u32 n) { return inArenaN(a, n); }  // Red Three
+inline u8* stackPtr(u8* M, u32 a) { return arenaPtrM(M, a); }
 inline u32 rd8S(u8* M, u32 a) { return rd8(M, a); }
 inline u32 rd16S(u8* M, u32 a) { return rd16(M, a); }
 inline u32 rd32S(u8* M, u32 a) { return rd32(M, a); }
@@ -944,6 +947,19 @@ struct PsPairF {
     }
     if (psqStQi(M, addr, w, gqr, f0, f1)) [[likely]] return;  // Red Three: the quantized pair inline
     psqStoreQv(c, addr, w, gqr, double(f0), double(f1));
+}
+
+// Red Three: psq_l/psq_st through GQR0 (plain floats) at an r1 address: the saves and restores of f14-f31 (emit.cpp
+// g_stackAll). The stack accessors, so -DR2_STACK_CHECKED and the PC build keep their tests.
+inline PsPair psqLdS(Ctx&, u8* M, u32 a, bool w, u32) { return {s2d(rd32S(M, a)), w ? 1.0 : s2d(rd32S(M, a + 4))}; }
+inline PsPairF psqLdFS(Ctx&, u8* M, u32 a, bool w, u32) { return {bflt(rd32S(M, a)), w ? 1.0f : bflt(rd32S(M, a + 4))}; }
+inline void psqStS(Ctx&, u8* M, u32 a, bool w, u32, double f0, double f1) {
+    wr32S(M, a, d2s(f0));
+    if (!w) wr32S(M, a + 4, d2s(f1));
+}
+inline void psqStFS(Ctx&, u8* M, u32 a, bool w, u32, float f0, float f1) {
+    wr32S(M, a, fbits(f0));
+    if (!w) wr32S(M, a + 4, fbits(f1));
 }
 
 // --- RL-NX (Stage 9): VM sites ------------------------------------------------------------------------------

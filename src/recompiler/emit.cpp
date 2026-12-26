@@ -267,6 +267,12 @@ void scanSlots(const std::string& b, std::set<Slot>* touched, std::set<Slot>* wr
 // RL-NX (Stage 3): an access whose address is the stack pointer (r1 or r1 + d) takes the stack form (rd32S...,
 // ctx.h): no arena test and no slow-path call. R2RECOMP_STACKFAST=0 keeps the tested forms.
 bool g_stackFast = true;
+// Red Three: the r1 accesses withBase does not see take the stack forms too: the prologue's stwu (its address is the
+// statement's `ea`), lmw/stmw, and psq_l/psq_st through GQR0. In flight they were 3 % of the guest code's samples, each
+// stwu with the arena test, a possible wrSlow call and, in a VM-listed function, the TLB test. R2RECOMP_STACKALL=0 keeps
+// the tested forms.
+bool g_stackAll = true;
+bool stackOp(u32 base) { return g_stackFast && g_stackAll && g_locals && base == 1; }
 // RL-NX (Stage 4): set while a function that loads 0xCC01 with lis (the gather pipe's base, GXWGFifo) is emitted:
 // its non-stack wr8/wr16/wr32 become wr8P/wr16P/wr32P (ctx.h), which append a store to 0xCC008000 straight to the
 // gather buffer. R2RECOMP_PIPEFAST=0 keeps the plain forms.
@@ -423,6 +429,7 @@ void scanCalls(const std::string& b, Summary& out) {
     static const char* kSkip[] = {"addCarry", "addeCarry", "addOv", "sraw", "srawi", "fctiw", "psqLd", "psqSt", "psqLdF", "psqStF",
                                   "psqLdV", "psqStV", "psqLdFV", "psqStFV",  /* RL-NX (Stage 9) */
                                   "psqLdL", "psqStL", "psqLdFL", "psqStFL",  /* RL-NX (Stage 12) */
+                                  "psqLdS", "psqStS", "psqLdFS", "psqStFS",  /* Red Three: STACKALL */
                                   "fcmpv", "fcmpvF", "mfspr", "mtspr", "mftb", "mfsr", "mtsr", "dcbi", "icbi", "dcbz",
                                   "dcbzl", "tlbie", "traceEnter", "illegal", "oracleProbe", "lswi", "stswi"};
     for (size_t k = b.find("(c"); k != std::string::npos; k = b.find("(c", k + 2)) {
@@ -890,7 +897,9 @@ bool Emitter::insn(const Function& f, u32 pc, u32 w, std::string& o, bool& usesJ
     case 40: line(fmt("%s = rd16(%s);", R(D).c_str(), eaD(w).c_str())); return true;
     case 42: line(fmt("%s = u32(s32(s16(rd16(%s))));", R(D).c_str(), eaD(w).c_str())); return true;
     case 33: case 35: case 41: case 43: {
-        const char* ld = op(w) == 33 ? "rd32(ea)" : op(w) == 35 ? "rd8(ea)" : op(w) == 41 ? "rd16(ea)" : "u32(s32(s16(rd16(ea))))";
+        const bool sk = stackOp(A);  // Red Three
+        const char* ld = op(w) == 33 ? (sk ? "rd32S(M, ea)" : "rd32(ea)") : op(w) == 35 ? (sk ? "rd8S(M, ea)" : "rd8(ea)")
+                         : op(w) == 41 ? (sk ? "rd16S(M, ea)" : "rd16(ea)") : sk ? "u32(s32(s16(rd16S(M, ea))))" : "u32(s32(s16(rd16(ea))))";
         line(fmt("{ u32 ea = %s + %s; %s = %s; %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(), R(D).c_str(), ld,
                  R(A).c_str()));
         return true;
@@ -900,14 +909,15 @@ bool Emitter::insn(const Function& f, u32 pc, u32 w, std::string& o, bool& usesJ
     case 44: line(fmt("wr16(%s, %s);", eaD(w).c_str(), R(D).c_str())); return true;
     case 37: case 39: case 45: {
         const char* st = op(w) == 37 ? "wr32" : op(w) == 39 ? "wr8" : "wr16";
-        line(fmt("{ u32 ea = %s + %s; %s(ea, %s); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(), st, R(D).c_str(),
-                 R(A).c_str()));
+        line(fmt("{ u32 ea = %s + %s; %s%s(%sea, %s); %s = ea; }", R(A).c_str(), hex(u32(simm(w))).c_str(), st, stackOp(A) ? "S" : "",
+                 stackOp(A) ? "M, " : "", R(D).c_str(), R(A).c_str()));  // Red Three: stackOp
         return true;
     }
     case 46: {  // lmw
         // RL-NX (9.55): one arena test for the whole range (inArenaN), then plain loads; otherwise word by word
-        std::string s = fmt("{ u32 ea = %s; if (inArenaN(ea, %u)) [[likely]] { const u8* q_ = arenaPtrM(M, ea);",
-                            eaD(w).c_str(), (32 - D) * 4);
+        const bool sk = stackOp(A);  // Red Three
+        std::string s = fmt("{ u32 ea = %s; if (%s(ea, %u)) [[likely]] { const u8* q_ = %s(M, ea);",
+                            eaD(w).c_str(), sk ? "inStackN" : "inArenaN", (32 - D) * 4, sk ? "stackPtr" : "arenaPtrM");
         for (u32 r = D; r < 32; r++) s += fmt(" %s = ld32be(q_ + %u);", R(r).c_str(), (r - D) * 4);
         s += " } else {";
         for (u32 r = D; r < 32; r++) s += fmt(" %s = rd32(ea + %u);", R(r).c_str(), (r - D) * 4);
@@ -915,8 +925,9 @@ bool Emitter::insn(const Function& f, u32 pc, u32 w, std::string& o, bool& usesJ
         return true;
     }
     case 47: {  // stmw
-        std::string s = fmt("{ u32 ea = %s; if (inArenaN(ea, %u)) [[likely]] { u8* q_ = arenaPtrM(M, ea);",
-                            eaD(w).c_str(), (32 - D) * 4);
+        const bool sk = stackOp(A);  // Red Three
+        std::string s = fmt("{ u32 ea = %s; if (%s(ea, %u)) [[likely]] { u8* q_ = %s(M, ea);",
+                            eaD(w).c_str(), sk ? "inStackN" : "inArenaN", (32 - D) * 4, sk ? "stackPtr" : "arenaPtrM");
         for (u32 r = D; r < 32; r++) s += fmt(" st32be(q_ + %u, %s);", (r - D) * 4, R(r).c_str());
         s += " } else {";
         for (u32 r = D; r < 32; r++) s += fmt(" wr32(ea + %u, %s);", (r - D) * 4, R(r).c_str());
@@ -961,13 +972,14 @@ bool Emitter::insn(const Function& f, u32 pc, u32 w, std::string& o, bool& usesJ
         const bool upd = op(w) == 57 || op(w) == 61;
         const bool st = op(w) >= 60;
         std::string ea = A == 0 && !upd ? hex(u32(d)) : fmt("%s + %s", R(A).c_str(), hex(u32(d)).c_str());
+        const char* sk = I == 0 && g_gqr0Const && stackOp(A) ? "S" : "";  // Red Three
         // RL-NX (9.55): psqLd/psqSt take the FPR locals by reference and the RAM base M
         if (st)
-            line(fmt("{ u32 ea = %s; %s(c, M, ea, %s, %s, %s, %s);%s }", ea.c_str(), isFloatFpr(D) ? "psqStF" : "psqSt", W ? "true" : "false", gqrArg(I).c_str(),  // RL-NX (Stage 1): gqrArg
+            line(fmt("{ u32 ea = %s; %s%s(c, M, ea, %s, %s, %s, %s);%s }", ea.c_str(), isFloatFpr(D) ? "psqStF" : "psqSt", sk, W ? "true" : "false", gqrArg(I).c_str(),  // RL-NX (Stage 1): gqrArg
                      F(D).c_str(), P(D).c_str(), upd ? (" " + R(A) + " = ea;").c_str() : ""));
         else
-            line(fmt("{ u32 ea = %s; const auto q_ = %s(c, M, ea, %s, %s); %s = q_.a; %s = q_.b;%s }",  // RL-NX (Stage 1): gqrArg
-                     ea.c_str(), isFloatFpr(D) ? "psqLdF" : "psqLd", W ? "true" : "false", gqrArg(I).c_str(), F(D).c_str(), P(D).c_str(),
+            line(fmt("{ u32 ea = %s; const auto q_ = %s%s(c, M, ea, %s, %s); %s = q_.a; %s = q_.b;%s }",  // RL-NX (Stage 1): gqrArg
+                     ea.c_str(), isFloatFpr(D) ? "psqLdF" : "psqLd", sk, W ? "true" : "false", gqrArg(I).c_str(), F(D).c_str(), P(D).c_str(),
                      upd ? (" " + R(A) + " = ea;").c_str() : ""));
         return true;
     }
@@ -2081,6 +2093,7 @@ bool Emitter::canClobber(const std::string& s) {
     // tables and FPSCR; their values travel through the locals.
     static const char* kPure[] = {"addCarry(c", "addeCarry(c", "addOv(c", "sraw(c", "srawi(c", "fctiw(c",
                                   "psqLd(c", "psqSt(c", "psqLdF(c", "psqStF(c", "fcmpv(c", "fcmpvF(c", "mfspr(c", "mtspr(c", "mftb(c", "mfsr(c",
+                                  "psqLdS(c", "psqStS(c", "psqLdFS(c", "psqStFS(c",
                                   "mtsr(c", "dcbi(c", "icbi(c", "dcbz(c", "dcbzl(c", "tlbie(c",
                                   "traceEnter(c", "illegal(c", };
     std::string t = s;
@@ -2128,6 +2141,8 @@ bool Emitter::write(const std::string& outDir, int files) {
         g_abiOn = g_locals && !(ab && *ab == '0');
         const char* sf = getenv("R2RECOMP_STACKFAST");  // RL-NX (Stage 3)
         g_stackFast = !(sf && *sf == '0');
+        const char* sa = getenv("R2RECOMP_STACKALL");  // Red Three
+        g_stackAll = !(sa && *sa == '0');
         const char* vs = getenv("R2RECOMP_VMSITES");  // RL-NX (Stage 9)
         g_vmInline = !(vs && *vs == '0');
         const char* vf = getenv("R2RECOMP_VMFNS");  // RL-NX (audit 2026-11-27)
