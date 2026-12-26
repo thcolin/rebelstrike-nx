@@ -141,6 +141,46 @@ static void hudEdgesFrame() {
                          !(lines > 0 && lines < 400));
 }
 
+// The renderer's matrix streams (0x7F3A93B4) fill 4 KiB halves of the locked cache and DMA them out whole
+// (0x7F3A9570) into the level's GPU ring, a buffer of the main heap. A stream object: +0xC its reservation in the
+// ring, +0x14 the reservation's end. When the ring is nearly full the reservation is cut to the space left but the
+// streams' slots are not, so in a heavy frame a store ran past the ring's end into the next heap block's header, and
+// the game's per-frame heap walk followed a matrix float as a pointer (Triumph of the Rebellion with the wide view).
+// Such a store is cut at the ring's end. The ring object (0x8000AAB0, at r13 - 0x7FE0): +0x34 base, +0x44 size, +0x40
+// the size in use: 0x8000A7A4 lends the ring's last bytes to another user until 0x8000A824 takes them back.
+// Red Three also reads the stream object from r31 here. Our generated code keeps r31 in a local across this call
+// (c.r[31] is stale), so this goes by the store's address and return address alone. R2_NO_RING_CLAMP=1: as before.
+static constexpr u32 kRingObjPtr = 0x800A88A0u - 0x7FE0u;
+static constexpr u32 kStreamFlushLr = 0x7F3A95DCu;  // the store of 0x7F3A9570
+struct GpuRing { u32 lo = 0, hi = 0, use = 0; };    // physical; use: the end of the part in use
+static bool gpuRing(GpuRing& r) {
+    const u32 ring = rd32(kRingObjPtr);
+    // (the object is in the VM heap: read only when its page is mapped, which never runs the game's pager)
+    if (!(ring - 0x80000000u < kMem1Size - 0x48u) && !(isVm(ring) && vmMapped(ring) && vmMapped(ring + 0x47))) return false;
+    const u32 base = rd32(ring + 0x34), size = rd32(ring + 0x44), use = rd32(ring + 0x40);
+    if (base - 0x80000000u >= kMem1Size || (base & 0x1F) || !size || (size & 0x7FF) || size > kMem1Size) return false;
+    r.lo = base & 0x01FFFFFFu;
+    r.hi = r.lo + size;
+    r.use = use && use < size ? r.lo + use : r.hi;
+    return true;
+}
+
+// How much of a locked cache DMA store of `bytes` to `mem` is done (cpu.cpp)
+u32 lockedCacheStoreLimit(u32 mem, u32 bytes) {
+    static const bool off = envFlag("R2_NO_RING_CLAMP");
+    GpuRing r;
+    if (off || !gpuRing(r)) return bytes;
+    const u32 p = mem & 0x01FFFFFFu;
+    const u32 end = curCtx().lr == kStreamFlushLr ? r.use : r.hi;  // (the bytes lent out are not the streams')
+    if (p < r.lo || p >= r.hi || p + bytes <= end) return bytes;
+    const u32 kept = p < end ? end - p : 0;
+    static int n = 0;
+    if (n++ < 20)
+        logf("ring", "locked cache store to %08X (%X bytes, lr %08X) cut to %X: GPU ring %08X-%08X, in use to %08X", mem, bytes,
+             curCtx().lr, kept, r.lo, r.hi, r.use);
+    return kept;
+}
+
 void hleFrame() {
     unlocksFrame();
     hangarFrame();
