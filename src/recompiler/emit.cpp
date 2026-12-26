@@ -195,8 +195,17 @@ std::string toFloatExpr(std::string e) {
     sub("rsingle(", "(");
     return e;
 }
+// Red Three: a float compare leaves FPSCR[FPCC] alone. Each one read, masked and wrote c.fpscr for a field only mffs and
+// mcrfs can read back. Rebel Strike has seven mffs and no mcrfs: five store FPSCR in an OSContext or return it to the
+// OS's error handler (0x80016998, 0x80017430, 0x8002003C, 0x800221B4, 0x8003CF50), two save it around a change of
+// rounding mode (0x8003E69C, 0x8003E6C4), and none looks at FPCC. R2RECOMP_FPCC=1 keeps the field.
+bool g_fpcc = false;
 // a compare of two float-typed FPRs compares the floats (no widening); anything else the doubles
-const char* cmpFn(u32 a, u32 b) { return g_psFloat && isFloatFpr(a) && isFloatFpr(b) ? "fcmpvF" : "fcmpv"; }
+std::string cmpExpr(u32 a, u32 b, const std::string& x, const std::string& y) {
+    const bool flt = g_psFloat && isFloatFpr(a) && isFloatFpr(b);
+    if (!g_fpcc) return fmt("%s(%s, %s)", flt ? "fcmpcF" : "fcmpc", x.c_str(), y.c_str());
+    return fmt("%s(c, %s, %s)", flt ? "fcmpvF" : "fcmpv", x.c_str(), y.c_str());
+}
 bool usesTok(const std::string& e0, const std::string& e1, const char* t) {
     return e0.find(t) != std::string::npos || e1.find(t) != std::string::npos;
 }
@@ -1238,7 +1247,7 @@ bool Emitter::fp63(u32 w, std::string& o) const {
     case 31: line(fmt("%s = -fma_(%s, %s, %s);", F(D).c_str(), F(A).c_str(), F(C).c_str(), F(B).c_str())); return fin();
     }
     switch (xo10(w)) {
-    case 0: case 32: line(fmt("%s = %s(c, %s, %s);", CR(crfD(w)).c_str(), cmpFn(A, B), F(A).c_str(), F(B).c_str())); return true;  // RL-NX (Stage 2)
+    case 0: case 32: line(fmt("%s = %s;", CR(crfD(w)).c_str(), cmpExpr(A, B, F(A), F(B)).c_str())); return true;  // RL-NX (Stage 2)
     case 12: line(fmt("%s = %s = rsingle(%s);", F(D).c_str(), P(D).c_str(), F(B).c_str())); return fin();
     case 14: line(fmt("%s = ctiwBits(fctiw(c, %s, false));", F(D).c_str(), F(B).c_str())); return fin();
     case 15: line(fmt("%s = ctiwBits(fctiwz_(%s));", F(D).c_str(), F(B).c_str())); return fin();  // RL-NX (Stage 2): inline
@@ -1301,8 +1310,8 @@ bool Emitter::ps(const Function&, u32 pc, u32 w, std::string& o) const {
         return fin();
     };
     switch (xo10(w)) {
-    case 0: case 32: line(fmt("%s = %s(c, %s, %s);", CR(crfD(w)).c_str(), cmpFn(A, B), F(A).c_str(), F(B).c_str())); return true;  // RL-NX (Stage 2)
-    case 64: case 96: line(fmt("%s = %s(c, %s, %s);", CR(crfD(w)).c_str(), cmpFn(A, B), P(A).c_str(), P(B).c_str())); return true;
+    case 0: case 32: line(fmt("%s = %s;", CR(crfD(w)).c_str(), cmpExpr(A, B, F(A), F(B)).c_str())); return true;  // RL-NX (Stage 2)
+    case 64: case 96: line(fmt("%s = %s;", CR(crfD(w)).c_str(), cmpExpr(A, B, P(A), P(B)).c_str())); return true;
     case 40: return lanes("fneg_(b0)", "fneg_(b1)", false);
     case 72: return lanes("b0", "b1", false);
     case 136: return lanes("fnabs_(b0)", "fnabs_(b1)", false);
@@ -2171,6 +2180,8 @@ bool Emitter::write(const std::string& outDir, int files) {
         g_stackAll = !(sa && *sa == '0');
         const char* pl = getenv("R2RECOMP_POLLPURE");
         g_pollPure = g_locals && !(pl && *pl == '0');
+        const char* fc = getenv("R2RECOMP_FPCC");
+        g_fpcc = !g_locals || (fc && *fc == '1');
         const char* vs = getenv("R2RECOMP_VMSITES");  // RL-NX (Stage 9)
         g_vmInline = !(vs && *vs == '0');
         const char* vf = getenv("R2RECOMP_VMFNS");  // RL-NX (audit 2026-11-27)

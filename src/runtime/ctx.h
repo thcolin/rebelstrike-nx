@@ -834,6 +834,9 @@ inline u8 fcmpvF(Ctx& c, float a, float b) {
     c.fpscr = (c.fpscr & ~0xF000u) | (u32(v) << 12);
     return v;
 }
+// Red Three: the same results without FPSCR[FPCC] (emit.cpp g_fpcc)
+inline u8 fcmpc(double a, double b) { return (a != a || b != b) ? 1 : a < b ? 8 : a > b ? 4 : 2; }
+inline u8 fcmpcF(float a, float b) { return (a != a || b != b) ? 1 : a < b ? 8 : a > b ? 4 : 2; }
 void psqLoadQv(Ctx& c, u32 addr, bool w, u32 gqr, double out[2]);    // cpu.cpp: the quantized types
 void psqStoreQv(Ctx& c, u32 addr, bool w, u32 gqr, double p0, double p1);
 // Returns the pair instead of writing through references, so the emitter's scan sees `f = q_.a; p = q_.b;` as
