@@ -23,6 +23,7 @@
 #include <sys/mman.h>
 #endif
 
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 
@@ -467,7 +468,11 @@ void safepoint(Ctx& c, u32 pc) {
     // a save state request: the snapshot is taken here, with only recompiled frames (and the
     // runtime's own exception / page fault frames) below
     if (state::g_pending) [[unlikely]] state::service(c);
-    g_irqPending = 0;
+    // Cleared before the looks below, with a full barrier: the GP worker counts its event, then raises the flag. A plain
+    // store could land after gxGpPoll had read the old count and erase that raise (arm64 reorders them); the event then
+    // waited for the next timer event, up to a retrace.
+    __atomic_exchange_n(&g_irqPending, 0u, __ATOMIC_SEQ_CST);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     if (deterministicClock()) [[unlikely]] detTick();
     // RL-NX (9.57): PE events the GP thread posted (it raised g_irqPending to get here), and the bytes queued for
     // it made visible, so a guest waiting on a loop back-edge lets the GP get on.
@@ -484,6 +489,17 @@ void safepoint(Ctx& c, u32 pc) {
     } else if (decPending()) {
         decAck();
         deliverException(c, 8, pc);
+    }
+    // Audio catch-up: blocks that are due start here at once, each with its interrupt, instead of waiting for the timer
+    // thread (hw.cpp onAi). At most 24 blocks (120 ms) a safepoint.
+    for (int n = 0; n < 24 && (c.msr & kMsrEE) && aiCatchUpPending(); n++) {
+        if (!piPending() && !aiCatchUpStep()) break;
+        if (!piPending()) continue;
+        if (!currentContextReady()) [[unlikely]] {
+            g_irqPending = 1;
+            return;
+        }
+        deliverException(c, 4, pc);
     }
     // more to take once the handler is done (it runs with interrupts off)
     if (g_irqLine && (c.msr & kMsrEE)) g_irqPending = 1;

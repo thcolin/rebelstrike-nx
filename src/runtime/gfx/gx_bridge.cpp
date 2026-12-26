@@ -1697,7 +1697,7 @@ void prepareTextures() {
         // A CPU-made snapshot of the picture: skipping the intro early, Rebel Strike converts the
         // shown XFB (YUV in memory) to an RGB565 texture with the CPU (7F395998, written out by
         // locked-cache DMA) and fades it out. XFBs never reach guest memory here, so it converts
-        // zeros: a solid green picture. An XFB-sized RGB565 texture that is nearly one colour (no
+        // zeros: a solid green picture. An XFB-sized RGB565 texture that is nearly all that green (no
         // real picture is) is drawn from the last shown XFB's texture copy instead. R2_NO_XFB_TEXTURE: off.
         // The XFB itself drawn as a texture (skipping the intro cutscene): its memory is whatever
         // the game left there, so it is drawn from the texture copy made with its picture.
@@ -1711,12 +1711,15 @@ void prepareTextures() {
             }
         }
         if (!grab && !noXfbTexture && fmt == 4 && s_shownXfb && w == s_shownXfbW && h == s_shownXfbLines && !s_copyDests.count(addr)) {
-            // nearly one colour: the converted zeros came out with a few hundred odd texels
+            // nearly all pure green: converted zeros give 0420, and converted 0420 words left in
+            // the other XFB's memory give 0320 (an XFB re-laid at 304 lines for a cinematic starts
+            // at line 304 of the 450-line one, so one snapshot can hold both, split there). Only
+            // those two count (a dark picture can be all green-and-black). A few hundred odd texels are allowed.
             const u32 bytes = w * h * 2;
             const u8* p = physPtr(addr, bytes);
             if (p && (p[0] | p[1])) {
-                u32 odd = 0;
-                for (u32 i = 2; i < bytes && odd <= bytes / 200; i += 2) odd += p[i] != p[0] || p[i + 1] != p[1];
+                u32 odd = 0;  // texels other than 0420 and 0320 (RGB565, big-endian)
+                for (u32 i = 0; i < bytes && odd <= bytes / 200; i += 2) odd += p[i + 1] != 0x20 || (p[i] != 0x04 && p[i] != 0x03);
                 if (odd <= bytes / 200) {
                     // The snapshot is one picture, taken once: its stand-in stays the XFB that was
                     // shown when it was first drawn, and that XFB's copy is left as it is while
@@ -1736,7 +1739,7 @@ void prepareTextures() {
                         s_snapSoft = !sharp && (skipSeen || !paused);
                         static u32 logs = 0;
                         if (logs < 20 && ++logs)
-                            logf("gfx", "texture at %08X (%ux%u RGB565) is one colour (%02X%02X): a snapshot of an XFB; drawn from %08X's %scopy",
+                            logf("gfx", "texture at %08X (%ux%u RGB565) is converted zeros (green, %02X%02X first): a snapshot of an XFB; drawn from %08X's %scopy",
                                  addr, w, h, p[0], p[1], s_snapSrc, s_snapSoft ? "soft " : "");
                     }
                     s_snapFrame = s_frames;

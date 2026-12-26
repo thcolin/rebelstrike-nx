@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include <ctime>
 #include <mutex>
 #include <set>
@@ -49,8 +50,23 @@ void noteAccess(const char* dev, u32 a, bool write, u32 v) {
         const u32 k = ((a & 0xFFFE) << 1) | (write ? 1u : 0u);
         if (s_seenIo[k]) return;
         s_seenIo[k] = true;
-    } else if (!s_seen.insert((a & ~1u) | (write ? 1u : 0u)).second) {
-        return;
+    } else {
+        // EFB peeks (0xC8xxxxxx): the game checks a new screen spot for every lens flare and glow,
+        // thousands a mission; only the first few are worth a line (~100 lines a second
+        // on a Steam Deck). R2_LOG_ALL_EFB=1 logs them all again.
+        if ((a >> 24) == 0xC8) {
+            static const bool all = getenv("R2_LOG_ALL_EFB") && *getenv("R2_LOG_ALL_EFB") == '1';
+            static u32 efbLogged = 0;
+            constexpr u32 kEfbLines = 16;
+            if (!all) {
+                if (efbLogged > kEfbLines) return;
+                if (efbLogged++ == kEfbLines) {
+                    logf("io", "first EFB reads: %u logged, the rest not (R2_LOG_ALL_EFB=1 logs them all)", kEfbLines);
+                    return;
+                }
+            }
+        }
+        if (!s_seen.insert((a & ~1u) | (write ? 1u : 0u)).second) return;
     }
     logf("io", "first %s of %s reg %08X (%08X)", write ? "write" : "read", dev, a, v);
 }
@@ -1212,6 +1228,18 @@ bool musyxFrameBusy() {
     return (w && rdPhys32(w) == 1) || (a && rdPhys32(a) == 1);
 }
 
+// Audio catch-up (onAi, threads.cpp safepoint). R2_AI_CATCHUP=0: the old way (20 ms wait for MusyX, resync after 4 late
+// blocks, due blocks only from the timer thread).
+bool aiCatchUp() {
+    static const bool on = [] {
+        const char* v = getenv("R2_AI_CATCHUP");
+        return !v || atoi(v) != 0;
+    }();
+    return on;
+}
+// For the perf line, which the GX worker writes: block boundaries, how late they came, and blocks the clock skipped
+struct { std::atomic<u64> blocks{0}, lateSumUs{0}, lateMaxUs{0}, lost{0}; } s_aiClock;
+
 void onAi() {
     if (!s_aiDma.on) return;
     // The game hands the DMA its next buffer from the AI interrupt, and MusyX mixes a block two
@@ -1225,8 +1253,11 @@ void onAi() {
     // is done with that frame, looking again every 0.5 ms, at most kAiWaitMax: the catch-up
     // runs as fast as the game handles it and the host's audio cushion covers the delay.
     // Not while a cinematic is skipped: silent, and the audio clock must keep the game's pace.
+    // Catch-up: the game thread's safepoints also start due blocks (threads.cpp, aiCatchUpStep), a block waits for MusyX up
+    // to 100 ms, and the clock keeps counting from when blocks were due through stalls of up to 16 blocks (80 ms). Hitches
+    // of 20-44 ms threw it out of step, and the host's queue ran dry.
     const u64 now = tbNow();
-    constexpr u64 kAiWaitMax = kTbClock / 50;  // 20 ms
+    const u64 kAiWaitMax = aiCatchUp() ? kTbClock / 10 : kTbClock / 50;
     if (s_audioSpeed == 1.0 && (dspCsr() & CSR_AIDMSK) && s_aiDue && now - s_aiDue < kAiWaitMax &&
         musyxPlaying()) {
         const u32 next = ((u32(dsp[0x30 / 2]) << 16) | dsp[0x32 / 2]) & 0x03FFFFE0;
@@ -1244,6 +1275,12 @@ void onAi() {
             logf("ai", "boundary %.2f ms late: interrupt %s, next %08X%s", late, pending ? "NOT handled" : "handled",
                  next, next == s_aiDma.addr ? " = the block just played" : "");
     }
+    if (s_aiDue && s_audioSpeed == 1.0) {
+        const u64 lateUs = now > s_aiDue ? (now - s_aiDue) * 1000000 / kTbClock : 0;
+        s_aiClock.blocks++;
+        s_aiClock.lateSumUs += lateUs;
+        if (lateUs > s_aiClock.lateMaxUs) s_aiClock.lateMaxUs = lateUs;
+    }
     // the block just finished: latch the next one from the registers and interrupt
     s_aiDma.addr = ((u32(dsp[0x30 / 2]) << 16) | dsp[0x32 / 2]) & 0x03FFFFE0;
     s_aiDma.blocks = dsp[0x36 / 2] & 0x7FFF;
@@ -1260,7 +1297,10 @@ void onAi() {
     // Skipping shortens the blocks: MusyX (synthesis, sequencer, streams) keeps pace.
     u64& due = s_aiDue;
     const u64 period = u64(double(samples) * double(kTbClock) / (double(rate) * s_audioSpeed));
-    due = (due && now - due < 4 * period) ? due + period : now + period;
+    const u64 resync = aiCatchUp() && s_audioSpeed == 1.0 ? 16 : 4;
+    const bool keep = due && now - due < resync * period;
+    if (due && !keep && s_audioSpeed == 1.0 && period) s_aiClock.lost += (now - due) / period;
+    due = keep ? due + period : now + period;
     schedule(EV_AI, due);
 }
 
@@ -1437,6 +1477,28 @@ void peWrite(u32 off, u16 v) {
 }  // namespace
 
 bool viIsFramebuffer(u32 addr) { return std::find(s_viFbs.begin(), s_viFbs.end(), addr) != s_viFbs.end(); }
+
+std::string aiClockText() {
+    const u64 blocks = s_aiClock.blocks.exchange(0), sum = s_aiClock.lateSumUs.exchange(0), most = s_aiClock.lateMaxUs.exchange(0),
+              lost = s_aiClock.lost.exchange(0);
+    char t[128];
+    snprintf(t, sizeof t, "blocks late %.1f ms on average (at most %.0f), %llu skipped",
+             blocks ? double(sum) / 1000.0 / double(blocks) : 0.0, double(most) / 1000.0, (unsigned long long)lost);
+    return t;
+}
+
+bool aiCatchUpPending() {
+    return aiCatchUp() && s_aiDma.on && s_audioSpeed == 1.0 && (dspCsr() & CSR_AIDMSK) && s_aiDue && tbNow() >= s_aiDue &&
+           musyxPlaying();
+}
+bool aiCatchUpStep() {
+    if (!aiCatchUpPending() || musyxDspBusy()) return false;  // (the DSP thread's reply comes through a safepoint)
+    const u32 next = ((u32(dsp[0x30 / 2]) << 16) | dsp[0x32 / 2]) & 0x03FFFFE0;
+    if ((dspCsr() & CSR_AIDINT) || next == s_aiDma.addr || musyxFrameBusy()) return false;
+    unschedule(EV_AI);
+    onAi();
+    return true;
+}
 
 u8* aramBase() { return s_aram.data(); }
 

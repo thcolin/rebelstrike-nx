@@ -128,7 +128,8 @@ void sleepUs(u64 us, bool wakeable) {
 #endif
 
 void raisePending() {
-    g_irqPending = 1;
+    // after whatever the caller posted just before (threads.cpp safepoint clears it, then looks)
+    __atomic_store_n(&g_irqPending, 1u, __ATOMIC_SEQ_CST);
     signalGuest();
 }
 

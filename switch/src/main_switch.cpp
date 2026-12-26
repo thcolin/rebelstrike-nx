@@ -209,6 +209,7 @@ int main(int argc, char** argv) {
     rt::gfx::switchInit();  // Aurora: GX runs, the swapchain takes the window it just got back (§E 4)
     rt::audio::init();      // audout output, before the DSP starts producing blocks
     rt::hwInit();
+    rt::timeBaseInit();
     boot->msr = 0x2032;  // FP, IR, DR, RI; interrupts off until the guest's OS enables them
     rt::logf("boot", "%u recompiled functions; jumping to %s", rt::g_funcCount, rt::describeAddr(entry).c_str());
     rt::threadsRun(entry);  // the boot fiber runs the game; this thread only takes save states now
