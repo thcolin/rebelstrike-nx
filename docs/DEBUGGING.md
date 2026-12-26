@@ -71,6 +71,19 @@ structures that keep coming up. The agents in `.claude/agents/` point here.
 - A change to `config/GLRE64/hooks.txt` changes the generated code: regenerate here and copy the
   changed files into `Testing\gen_rs` in the same delivery.
 
+## Performance on the Switch
+
+- Measure the way the player starts the game. A forwarder's tile allows four cores (mask 0xf), hbmenu's netloader three
+  (0x7), and the thread placement of `switch/src/perf_switch.cpp` differs: on December 26 the bench ran at 25 fps where
+  the player's tile gave 22, with the third core empty. The `THREAD` lines of the log say which core each thread got.
+- Look at the seconds, not at the mean of a whole flight: the start of Yavin costs a third more than the rest of it.
+- Which thread limits: `[pm-thr]`. When `idle` of `[pm]` grows, the game thread waits for the others. `prof_report.py`
+  with `RL_NX_ROLE_TOP=20` lists every thread's functions (role 1 FIFO, 2 render, 5 bridge).
+- A first visit to a mission is another measurement: `uber=` and `skipped=` of `[pm-gx]` and `shaders_waiting=` of `[pm-dk]`
+  count the draws whose shader is missing. `switch/builder/make-shaderpack.py` builds the pack that fills them.
+- The first start after a large copy to the SD card reads it ten times slower (15 s more before the first frame), which
+  also shifts a scripted input. Throw that run away.
+
 ## Minidumps
 
 Sam's dumps (`Testing\Delete\*.DMP`) are 6-7 GB. Extract on the PC, stage only the pieces:
