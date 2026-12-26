@@ -1,0 +1,36 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Star Wars Rogue Squadron III: Rebel Strike",
+  "wikidata": "Q54304",
+  "system": "GameCube",
+  "type": "recomp",
+  "project": "rebelstrike-nx",
+  "status": "playable",
+  "targets": [
+    "Switch"
+  ],
+  "original": {
+    "region": "USA",
+    "serial": "GLRE64",
+    "sha1": "0d3dfdedabfad13f18e8e9ceaac5fb31f3d5e54b"
+  },
+  "toolchain": "Red Two",
+  "approach": "The game's PowerPC code translated to C++ ahead of time and compiled for the Switch, with the GameCube's system, sound and graphics rebuilt around it",
+  "maintainers": [
+    {
+      "name": "thcolin",
+      "link": "https://github.com/thcolin"
+    }
+  ],
+  "links": [
+    {
+      "label": "Red Three, the desktop port this one starts from",
+      "url": "https://github.com/TypingTurtle/red_three"
+    },
+    {
+      "label": "RogueLeaderNX, whose Switch code this port is built on",
+      "url": "https://github.com/digdat0/RogueLeaderNX"
+    }
+  ],
+  "notes": "The SHA-1 is that of main.dol; the European and Japanese discs are not supported. First mission played to its end on the console, six more run there for a minute or more. The other missions, co-op, versus and docked mode have not been tried on the console."
+}
