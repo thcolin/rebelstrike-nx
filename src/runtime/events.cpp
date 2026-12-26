@@ -13,6 +13,7 @@
 #include <condition_variable>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>  // RL-NX: getenv for R2_DETERMINISTIC (phase 0b)
@@ -309,7 +310,10 @@ static bool idleSkip(u64 now) {
     if (e - now > 50 * ms) return false;  // (a long wait is the game's own, not a load)
     const u64 last = diagLastPresentTb(), host = tbHostNow();
     const bool viOff = viXfbLines() == 0;
-    if (!viOff && (!last || host - last < 40 * ms)) return false;
+    // Late against the game's own pace, not only against 60 fps: on the Switch a heavy battle takes more than 40 ms a
+    // frame, and skipping the waits inside each of them ran the guest clock 2.7 times too fast (500 audio blocks in
+    // 0.92 s instead of 2.5). More interrupts and mixes per frame then kept every frame that slow: 25 fps fell to 15.
+    if (!viOff && (!last || host - last < std::max(40 * ms, 3 * diagFrameTb()))) return false;
     // at most 150 ms per stretch without frames (the sound queue takes the burst)
     static u64 stretchLast = 0, stretchWarp = 0;
     if (stretchLast != last) stretchLast = last, stretchWarp = 0;

@@ -384,6 +384,9 @@ void diagStart() {
 
 u64 diagLastPresentTb() { return s_lastPresent.load(std::memory_order_relaxed); }
 
+static std::atomic<u64> s_frameTb{0};
+u64 diagFrameTb() { return s_frameTb.load(std::memory_order_relaxed); }
+
 // A freeze capture asked for by the caller: on the Switch, a game that waits for good can still present the
 // same picture every retrace, so the watchdog above never sees the frames stop (host_switch.cpp, guest quiet).
 void diagFreezeCapture(const char* why) { writeFreezeCapture(why, 0.0); }
@@ -398,6 +401,10 @@ void diagFramePresented(u32 draws, u64 presentTb) {
         return;
     }
     const u64 interval = now - w.last, period = u64(double(kTbClock) / viRate());
+    if (interval < kTbClock / 4) {
+        const u64 avg = s_frameTb.load(std::memory_order_relaxed);
+        s_frameTb.store(avg ? (avg * 7 + interval) / 8 : interval, std::memory_order_relaxed);
+    }
     w.last = now;
     w.frames++;
     if (interval > period + period / 2) w.slow++;

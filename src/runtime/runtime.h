@@ -74,6 +74,7 @@ void profilerStart();  // profiler.cpp: R2_PROFILE=<seconds> (call on the guest'
 // perf line every 30 s. diagStart on the guest's host thread; diagFramePresented per frame.
 void diagStart();
 void diagFramePresented(u32 draws, u64 presentTb);
+u64 diagFrameTb();  // time between presented frames, averaged over the last ones; loads and stalls left out (0: none yet)
 u64 diagLastPresentTb();  // time base of the last frame the game presented (0: none yet)  // presentTb: time in aurora_end_frame
 extern u64 g_idleTb;  // time the guest's host thread waited for the next event (idleWait)
 
