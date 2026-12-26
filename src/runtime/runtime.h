@@ -103,6 +103,7 @@ extern bool g_interpHitLimit;
 // --- time and events ------------------------------------------------------------------
 constexpr u64 kBusClock = 162000000, kCpuClock = 486000000, kTbClock = kBusClock / 4;
 u64 tbNow();
+void timeBaseInit();  // cpu.cpp: the guest's clock from the host's local time, once before the guest boots
 extern u64 g_warpTb;  // total idle skip (events.cpp)
 u64 tbHostNow();  // the host's clock in time base units (tbNow less any idle skip, events.cpp)                       // guest time base (40.5 MHz)
 void schedule(int id, u64 atTb);   // (re)arm event id at time base value

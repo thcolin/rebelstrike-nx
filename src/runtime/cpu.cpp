@@ -1,8 +1,10 @@
 // CPU helpers called by recompiled code: SPRs, cache ops, paired-single quantization,
 // estimates, indirect dispatch.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <ctime>
 #include <limits>
 #include <vector>
 
@@ -406,6 +408,36 @@ void mtspr(Ctx& c, u32 spr, u32 v) {
 u32 mftb(Ctx&, u32 which) {
     const u64 t = g_oracleIo ? g_oracleTb : tbNow() + s_tbOffset;  // RL-NX (9.55): frozen inside an oracle probe
     return which == 269 ? u32(t >> 32) : u32(t);
+}
+
+// A GameCube's boot ROM sets the time base from the console's clock: the local date and time since 2000-01-01. The game
+// reads it for Tatooine Training's time of day (0x7F326940), a level's day or night and another's music (0x7F32D504,
+// 0x7F334490) and the memory card's file times. From 0, every session began at midnight. Only the guest's view moves:
+// events, retraces and the decrementer go by tbNow(). A scripted run still starts at 0, so that two runs are alike;
+// R2_CLOCK=HH:MM sets a time of day, R2_CLOCK=local the clock.
+void timeBaseInit() {
+    const char* env = getenv("R2_CLOCK");
+    int hh = 0, mm = 0;
+    s64 secs = 0;
+    if (env && sscanf(env, "%d:%d", &hh, &mm) == 2 && hh >= 0 && hh < 24 && mm >= 0 && mm < 60) {
+        secs = hh * 3600 + mm * 60;
+    } else {
+        const bool scripted = getenv("R2_INPUT") || envFlag("R2_DETERMINISTIC") || envFlag("R2_HEADLESS") || envFlag("R2_BACKGROUND");
+        if (scripted && !(env && !strcmp(env, "local"))) return;
+        const time_t now = time(nullptr);
+        tm lt{};
+#ifdef _WIN32
+        localtime_s(&lt, &now);
+#else
+        localtime_r(&now, &lt);
+#endif
+        using namespace std::chrono;
+        const auto day = sys_days{year{lt.tm_year + 1900} / (lt.tm_mon + 1) / lt.tm_mday} - sys_days{year{2000} / 1 / 1};
+        secs = std::max<s64>(0, s64(day.count()) * 86400 + lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec);
+    }
+    s_tbOffset = u64(secs) * kTbClock - tbNow();
+    logf("clock", "the game's clock starts %lld days after 2000-01-01, at %02lld:%02lld", (long long)(secs / 86400),
+         (long long)(secs / 3600 % 24), (long long)(secs / 60 % 60));
 }
 
 extern volatile u32 g_irqLine;
