@@ -152,10 +152,6 @@ int main(int argc, char** argv) {
     // RL-NX: R2_ICOUNT=1 (guest instruction metering) and R2_STATE_HASH=<frame>[,...] (the
     // differential harness) are read here, before the guest boots. Both are inert otherwise.
     rt::meterInit();
-    // RL-NX: R2_DETERMINISTIC=1 - the guest's clock becomes a virtual one that moves one frame period per
-    // presented frame (runtime/events.cpp), which is what makes a state hash at frame N comparable between
-    // two runs, and a performance A/B the same work each time.
-    rt::detInit();
     // RL-NX: R2_ORACLE=<n> - the oracle test (runtime/oracle.cpp): n guest functions are run under the
     // interpreter and under the recompiled code from identical bytes, and must agree.
     rt::oracleInit();

@@ -85,10 +85,9 @@ void meterInit();
 void meterFrame(u32 frame);
 u64 guestStateHash();
 
-// RL-NX (PERF_PLAN phase 0b): R2_DETERMINISTIC=1 replaces the guest's wall clock with a virtual one that
-// advances one frame period per presented frame (events.cpp). detInit reads the switch, detAdvanceFrame
-// moves the clock, deterministicClock says whether it is on.
-void detInit();
+// R2_DETERMINISTIC=1 replaces the guest's wall clock with one its own code moves (events.cpp, detInit).
+// detTick: a loop back-edge; detAdvanceFrame: the game starts a frame.
+void detTick();
 void detAdvanceFrame();
 bool deterministicClock();
 

@@ -398,9 +398,6 @@ void discShutdown() {
 void viFrameHook() {
     static u32 s_frames = 0;
     static u64 s_last = 0;
-    // RL-NX: R2_DETERMINISTIC=1 - one presented frame is the only thing that moves the guest's clock, so
-    // the same frame index is the same amount of emulated time on every run (events.cpp detAdvanceFrame).
-    detAdvanceFrame();
     // RL-NX: the profiler switched on from the menu's PERF page stays on for the next start (settings.ini
     // profiler=1), so the state has to be applied once the settings are loaded.
     static const bool s_profApplied = []() {

@@ -461,6 +461,8 @@ inline void wr32r(u8* M, u32 a, u32 v) { wr32(M, a, __builtin_bswap32(v)); }
 // call; any other address takes the ordinary accessor. The 13:28 explosion frames made ~470,000 pipe writes each,
 // every one through wrSlow. g_gpLimitP is g_gpLimit while the - menu's FAST PIPE row is on and null when it is
 // off (or g_gpLimit is null: oracle, R2_DRAW_CALLER), which sends every write back down the 12:46 path.
+extern u8* g_gpCur RT_HIDDEN;
+void gxGatherBurst();  // gx_fifo.cpp: the buffer reached 32 bytes
 extern u8* g_gpLimitP RT_HIDDEN;
 inline void wr8P(u8* M, u32 a, u32 v) {
     u8* d = g_gpCur;

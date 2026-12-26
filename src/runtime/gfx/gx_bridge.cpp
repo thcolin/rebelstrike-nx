@@ -43,6 +43,8 @@
 extern "C" void melee_nx_log_flush(void);  // RL-NX: log_switch.cpp
 extern "C" int rlnxRelaunchRequested(void);   // RL-NX (2026-11-27): updater_switch.cpp
 extern "C" void rlnxRelaunchTeardown(void);  // relaunch_switch.cpp, does not return
+#else
+static void melee_nx_log_flush() {}
 #endif
 #include <cstdio>
 #include <cstdlib>
@@ -4773,7 +4775,9 @@ bool switchInit() {
 #endif
     const AuroraInfo info = aurora_initialize(0, nullptr, &cfg);
     logf("gfx", "Aurora up: backend %d, window %ux%u", int(info.backend), info.windowSize.width, info.windowSize.height);
+#if defined(__SWITCH__)
     hdStart();  // RL-NX (Stage 12): HD TEXTURES
+#endif
     s_xfb = true;
     s_enabled = true;
     // RL-NX: the diagnostic switches are read here too. This is the console's entry (main_switch.cpp

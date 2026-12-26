@@ -468,6 +468,7 @@ void safepoint(Ctx& c, u32 pc) {
     // runtime's own exception / page fault frames) below
     if (state::g_pending) [[unlikely]] state::service(c);
     g_irqPending = 0;
+    if (deterministicClock()) [[unlikely]] detTick();
     // RL-NX (9.57): PE events the GP thread posted (it raised g_irqPending to get here), and the bytes queued for
     // it made visible, so a guest waiting on a loop back-edge lets the GP get on.
     gxGpPoll();

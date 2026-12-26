@@ -203,6 +203,7 @@ set(R2_RUNTIME_SOURCES
     src/runtime/interp.cpp
     src/runtime/profiler.cpp
     src/runtime/perfmon.cpp  # RL-NX: PERF LOG counters (perfmon.h)
+    src/runtime/oracle.cpp
     src/runtime/audio.cpp
     src/runtime/hle_musyx.cpp
     src/common/disc_image.cpp

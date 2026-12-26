@@ -155,10 +155,12 @@ void debugInit() {
         if (end && *end == ',') s_watchValFrom = strtod(end + 1, &end);
         if (end && *end == ',') s_watchValMinAddr = u32(strtoul(end + 1, nullptr, 16));
         g_watch = true;
+#if defined(__SWITCH__)
         // RL-NX: a by-value watch has no block; let every store through to watchStore instead.
         g_watchBlock = physPtr(0, 4);
         g_watchBlockLen = g_watchBlock ? kGuestRamSize : 0;
         if (kVmFlat && g_watchBlock) g_watchBlock -= kVmLen, g_watchBlockLen += kVmLen;  // Red Three: (else in MEM1)
+#endif
     }
 }
 
@@ -566,9 +568,9 @@ namespace {
 inline u8* psqHostPtr(u32 a, u32 n, bool write) {
 #if defined(__SWITCH__)
     if (inArenaN(a, n)) return arenaPtr(a);
-#endif
     if (a - kLockedCacheBase < kLockedCacheLen && (a & (kLockedCacheLen - 1)) + n <= kLockedCacheLen)
         return lockedCachePtr() + (a & (kLockedCacheLen - 1));
+#endif
     if (isVm(a) && !crossesPage(a, n)) return write ? vmw(a) : vmr(a);
     return nullptr;
 }

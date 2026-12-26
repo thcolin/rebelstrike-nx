@@ -132,22 +132,18 @@ void raisePending() {
     signalGuest();
 }
 
-// RL-NX (PERF_PLAN phase 0b): R2_DETERMINISTIC=1 - the guest's own clock.
-//
-// Two runs of one build at the same frame index reach different game states because the guest's timeline
-// is the wall clock: interrupts land where the host scheduler puts them, the decrementer and every timing
-// loop move with it, and a state hash taken at "frame 300" therefore reports a difference between a build
-// and itself. With this on, tbNow() - which is the timebase register, the decrementer, the event queue and
-// the audio pacing, all through one function - becomes a virtual counter that advances by exactly one
-// frame period per presented frame and stands still inside one. The guest then sees the same 60 Hz
-// timeline on every run, which is what makes the state hash comparable and a performance A/B fair.
-//
-// It is a boot.cfg switch, not a build switch, so the same NRO can be measured either way.
-namespace {
-bool s_det = false;      // RL-NX: R2_DETERMINISTIC - the guest's clock is virtual (detInit)
-u64 s_detTb = 0;
-u64 s_detPeriod = 0;
-}  // namespace
+// R2_DETERMINISTIC=1: the guest's own clock, for tests. Two runs of one build then do the same thing at the same
+// frame, a scripted press (R2_INPUT) lands where it did last time, and a run goes as fast as the machine allows.
+// The clock moves by R2_DET_STEP time base ticks (default 1) at each loop back-edge of the game's code, where
+// g_irqPending stays raised so that every one of them reaches safepoint(), and jumps to the next event when the
+// game idles. (RL-NX's first version moved it once a presented frame: the boot, which presents nothing while it
+// waits for the DSP, never ended.) R2_DET_FRAME_MS=<ms>: a presented frame takes at least that long of the
+// guest's time, to see what the game does at 40 or 20 frames a second.
+bool s_det = false;
+u64 s_detTb = 1;
+u64 s_detStep = 1;
+u64 s_detFrameTb = 0;   // R2_DET_FRAME_MS
+u64 s_detLastFrame = 0;
 
 std::atomic<bool> s_timerStop{false};  // RL-NX (2026-11-27): eventsShutdown, the Switch relaunch
 
@@ -178,8 +174,6 @@ void timerThread() {
 }
 }  // namespace
 
-// RL-NX (PERF_PLAN phase 0b): R2_DETERMINISTIC=1 - the guest's own clock. Defined outside the anonymous
-// namespace above because the frame hook in switch/src/host_switch.cpp calls detAdvanceFrame.
 bool deterministicClock() { return s_det; }
 
 // RL-NX (2026-11-27): ends the timer thread (the menu's update restart returns to hbloader, so no thread may outlive the image)
@@ -187,36 +181,31 @@ void eventsShutdown() { s_timerStop.store(true, std::memory_order_relaxed); }
 
 void detInit() {
     const char* v = getenv("R2_DETERMINISTIC");
-    const bool want = v && *v && *v != '0';
-    // Measured dead end, PERF_HANDOFF 9.47: with the clock standing still between presented frames the
-    // guest stops making progress during boot, where it waits on a DSP interrupt that only a moving
-    // timebase can raise (the run ended at 4.18 s, last line a DSP register write). The mechanism stays
-    // here for the next attempt - an instruction-driven clock - but it is not enabled, so that setting the
-    // switch cannot turn a working build into a hang.
-    if (want) {
-        logf("det", "R2_DETERMINISTIC is disabled: a frame-driven guest clock deadlocks the boot (PERF_HANDOFF 9.47)");
-    }
-    s_det = false;
+    s_det = v && *v && *v != '0';
     if (!s_det) return;
-    const double rate = viRate() > 0.0 ? viRate() : 60.0;
-    s_detPeriod = u64(double(kTbClock) / rate);
-    s_detTb = 0;
-    logf("det", "deterministic clock: the guest's timebase advances %llu ticks per presented frame (%.2f Hz), nothing in between",
-         (unsigned long long)s_detPeriod, rate);
+    if (const char* p = getenv("R2_DET_STEP")) s_detStep = std::max(1ull, strtoull(p, nullptr, 10));
+    if (const char* p = getenv("R2_DET_FRAME_MS")) s_detFrameTb = u64(atof(p) * double(kTbClock) / 1000.0);
+    g_irqPending = 1;
+    logf("det", "deterministic clock: %llu ticks per loop back-edge, frames of at least %.1f ms", (unsigned long long)s_detStep,
+         double(s_detFrameTb) * 1000.0 / double(kTbClock));
 }
 
-// One presented frame: the only place the guest's clock moves when determinism is on. Raising the pending
-// flag makes the guest re-evaluate the event queue at its next safepoint, so events due at the new time fire
-// on this frame rather than whenever the timer thread next wakes on the host's clock.
+// safepoint(): time passes; the flag stays up so that the next back-edge comes here too
+void detTick() {
+    s_detTb += s_detStep;
+    g_irqPending = 1;
+}
+
+// The game handed over a frame (on the game thread)
 void detAdvanceFrame() {
     if (!s_det) return;
-    s_detTb += s_detPeriod;
-    raisePending();
+    s_detTb = std::max(s_detTb, s_detLastFrame + s_detFrameTb);
+    s_detLastFrame = s_detTb;
 }
 
 #ifdef _WIN32
 u64 tbNow() {
-    if (s_det) return s_detTb;  // RL-NX: R2_DETERMINISTIC (phase 0b)
+    if (s_det) return s_detTb;
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     const u64 d = u64(t.QuadPart - s_qpcStart.QuadPart);
@@ -232,11 +221,13 @@ void eventsInit() {
     if (!s_timer) s_timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);  // before Windows 10 1803
     s_wakeEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     s_guestEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    detInit();
+    if (s_det) return;
     std::thread(timerThread).detach();
 }
 #else
 u64 tbNow() {
-    if (s_det) return s_detTb;  // RL-NX: R2_DETERMINISTIC (phase 0b)
+    if (s_det) return s_detTb;
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     const u64 ns = u64(t.tv_sec - s_start.tv_sec) * 1000000000ull + u64(t.tv_nsec) - u64(s_start.tv_nsec);
@@ -246,6 +237,8 @@ u64 tbNow() {
 
 void eventsInit() {
     clock_gettime(CLOCK_MONOTONIC, &s_start);
+    detInit();
+    if (s_det) return;
     std::thread([] {
         prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
         timerThread();
@@ -325,6 +318,13 @@ static bool idleSkip(u64 now) {
 }
 
 void idleWait(Ctx& c, u32 pc) {
+    if (s_det) {
+        const u64 e = s_earliest.load();
+        if (!g_irqLine && e != ~0ull && e > s_detTb) s_detTb = e;
+        gxGpKick();
+        safepoint(c, pc);
+        return;
+    }
     if (!g_irqPending && !g_irqLine && idleSkip(tbNow())) {
         g_irqPending = 1;  // the event is due now: run it at this poll
     }

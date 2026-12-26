@@ -391,6 +391,8 @@ void memLoadState(state::Reader& r) {
     r.bytes(g_base + kPortArena, kPortArenaSize);
 }
 
+void vmCensusFrame() {}  // (the census counts memory_switch.cpp's slow paths)
+
 }  // namespace rt
 
 #endif  // !defined(__SWITCH__)  (RL-NX: see memory_switch.cpp)
