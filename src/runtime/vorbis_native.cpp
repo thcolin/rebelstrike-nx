@@ -17,6 +17,7 @@ namespace rt {
 namespace {
 
 constexpr u32 kMaxChannels = 2, kMaxBlock = 2048, kMaxPosts = 65, kMaxPartitions = 256;
+constexpr u32 kDecoder = 0xF8, kBlock = 92;  // sizes of the decoder object and of the vorbis_block in it
 constexpr u32 kFromDb = 0x7F804BC8u;  // FLOOR_fromdB_LOOKUP[256], in the VM data
 
 inline u32 be32(const u8* p) {
@@ -28,8 +29,23 @@ inline void st32(u8* p, u32 v) {
     v = __builtin_bswap32(v);
     memcpy(p, &v, 4);
 }
-inline u32 word(u32 a) { return be32(memPtr(a)); }
-inline u8* ptrAt(u32 a) { return memPtr(word(a)); }
+
+// The guest memory whose host addresses follow the guest's: cached MEM1, and the VM region when it is flat (ctx.h
+// kVmFlat). The game's HeapAlloc (0x8000CF84) puts its decoders in the virtual heap first, at 0x7E000000. direct: n
+// bytes from a lie in one of the two; everything a decoder points to is in the decoder or in its heap, one block each.
+inline bool direct(u32 a, u32 n) {
+    const auto inside = [&](u32 base, u32 len) { return a - base < len && n <= len - (a - base); };
+    return inside(0x80000000u, kMem1Mapped) || (kVmFlat && inside(kVmStart, kVmLen));
+}
+inline u8* at(u32 a) {
+#if defined(__SWITCH__)
+    return arenaPtr(a);
+#else
+    return memPtr(a);
+#endif
+}
+inline u32 word(u32 a) { return be32(at(a)); }
+inline u8* ptrAt(u32 a) { return at(word(a)); }
 
 using P = float32x2_t;
 inline P ldBe(const u8* p) { return vreinterpret_f32_u8(vrev32_u8(vld1_u8(p))); }
@@ -59,9 +75,9 @@ struct Book {
     u32 dim, used, firstBits, maxBits;
     const u8 *values, *codes, *index, *lengths, *first;
     explicit Book(const u8* b)
-        : dim(be32(b)), used(be32(b + 8)), firstBits(be32(b + 36)), maxBits(be32(b + 40)), values(memPtr(be32(b + 16))),
-          codes(memPtr(be32(b + 20))), index(memPtr(be32(b + 24))), lengths(memPtr(be32(b + 28))),
-          first(memPtr(be32(b + 32))) {}
+        : dim(be32(b)), used(be32(b + 8)), firstBits(be32(b + 36)), maxBits(be32(b + 40)), values(at(be32(b + 16))),
+          codes(at(be32(b + 20))), index(at(be32(b + 24))), lengths(at(be32(b + 28))),
+          first(at(be32(b + 32))) {}
 
     // decode_packed_entry_number 0x7F60C2AC
     s32 entry(Bits& in) const {
@@ -130,7 +146,7 @@ inline s32 renderPoint(s32 x0, s32 x1, s32 y0, s32 y1, s32 x) {
 
 // floor1_inverse1 0x7F614C48: the posts' heights into fit; false: the floor is unused
 bool floorPosts(Bits& in, const u8* look, const u8* books, s32* fit) {
-    const u8* info = memPtr(be32(look + 1296));
+    const u8* info = at(be32(look + 1296));
     const s32 quant = s32(be32(look + 1292));
     const u32 posts = be32(look + 1284);
     if (in.read(1) != 1) return false;
@@ -177,7 +193,7 @@ bool floorPosts(Bits& in, const u8* look, const u8* books, s32* fit) {
 
 // floor1_inverse2 0x7F61529C with render_line 0x7F614A5C: d *= the floor's curve
 void floorCurve(const u8* look, const s32* fit, const float* fromDb, float* d, s32 n) {
-    const u8* info = memPtr(be32(look + 1296));
+    const u8* info = at(be32(look + 1296));
     const s32 mult = s32(be32(info + 832));
     const u32 posts = be32(look + 1284);
     s32 lx = 0, ly = fit[0] * mult;
@@ -205,10 +221,10 @@ void floorCurve(const u8* look, const s32* fit, const float* fromDb, float* d, s
 // --- residues 1 and 2 (_01inverse 0x7F612468, res2_inverse 0x7F612B9C) ------------------------------------------------
 // out: the channels to fill, one array each. Residue 2 is residue 1 on its channels interleaved in one array.
 void residue(Bits& in, const u8* look, float* const* out, u32 channels) {
-    const u8* info = memPtr(be32(look));
+    const u8* info = at(be32(look));
     const u32 stages = be32(look + 8), begin = be32(info), group = be32(info + 8);
-    const Book phrase(memPtr(be32(look + 16)));
-    const u8 *parts = memPtr(be32(look + 20)), *map = memPtr(be32(look + 28));
+    const Book phrase(at(be32(look + 16)));
+    const u8 *parts = at(be32(look + 20)), *map = at(be32(look + 28));
     const u32 count = (be32(info + 4) - begin) / group;
     const u8* classes[kMaxChannels][kMaxPartitions];  // the decodemap row of each phrase
     for (u32 s = 0; s < stages; s++) {
@@ -219,14 +235,14 @@ void residue(Bits& in, const u8* look, float* const* out, u32 channels) {
                     if (k == -1) return;
                     const u32 row = be32(map + 4 * k);
                     if (!row) return;
-                    classes[ch][l] = memPtr(row);
+                    classes[ch][l] = at(row);
                 }
             for (u32 k = 0; k < phrase.dim && i < count; k++, i++)
                 for (u32 ch = 0; ch < channels; ch++) {
                     const u32 cls = be32(classes[ch][l] + 4 * k);
                     if (!(be32(info + 20 + 4 * cls) >> s & 1)) continue;
-                    const u32 book = be32(memPtr(be32(parts + 4 * cls)) + 4 * s);
-                    if (book && !Book(memPtr(book)).add(in, out[ch] + begin + i * group, group)) return;
+                    const u32 book = be32(at(be32(parts + 4 * cls)) + 4 * s);
+                    if (book && !Book(at(book)).add(in, out[ch] + begin + i * group, group)) return;
                 }
         }
     }
@@ -331,7 +347,7 @@ void bitreverse(const u8* t, const u8* bit, float* w0, u32 n) {
 
 void mdct(const u8* init, const float* in, float* out) {
     const u32 n = be32(init), n2 = n / 2, n4 = n / 4;
-    const u8 *trig = memPtr(be32(init + 8)), *t = trig + 4 * n4;
+    const u8 *trig = at(be32(init + 8)), *t = trig + 4 * n4;
     float* o = out + n2 + n4;
     for (s32 i = s32(n2) - 7; i >= 0; i -= 8, t += 16) {
         const P a = {in[i], in[i + 2]}, b = {in[i + 4], in[i + 6]}, ta = ldBe(t + 8), tb = ldBe(t);
@@ -355,7 +371,7 @@ void mdct(const u8* init, const float* in, float* out) {
     for (s32 i = 1; i < stages; i++)
         for (u32 j = 0; j < 1u << i; j++) butterfly(trig, x + (n2 >> i) * j, n2 >> i, 4u << i);
     for (u32 j = 0; j < n2; j += 32) butterfly32(x + j);
-    bitreverse(trig + 4 * n, memPtr(be32(init + 12)), out, n);
+    bitreverse(trig + 4 * n, at(be32(init + 12)), out, n);
 
     t = trig + 4 * n2;
     float *o1 = out + n2 + n4, *o2 = o1;
@@ -401,7 +417,7 @@ void window(const float* s, u8* d, const u8* windows, const u8* sizes, u32 lW, u
     if (!w) lW = nW = 0;
     const u32 n = be32(sizes + 4 * w), ln = be32(sizes + 4 * lW), rn = be32(sizes + 4 * nW);
     const u32 left = n / 4 - ln / 4, right = n / 2 + n / 4 - rn / 4;
-    const u8 *wl = memPtr(be32(windows + 4 * lW)), *wr = memPtr(be32(windows + 4 * nW)) + 4 * (rn / 2);
+    const u8 *wl = at(be32(windows + 4 * lW)), *wr = at(be32(windows + 4 * nW)) + 4 * (rn / 2);
     memset(d, 0, 4 * left);
     u32 i = left;
     for (; i < left + ln / 2; i += 4, wl += 16) stBeQ(d + 4 * i, vmulq_f32(vld1q_f32(s + i), ldBeQ(wl)));
@@ -416,9 +432,9 @@ void window(const float* s, u8* d, const u8* windows, const u8* sizes, u32 lW, u
 
 bool blockSizeOk(u32 n) { return n >= 64 && n <= kMaxBlock && !(n & (n - 1)); }
 
-bool refused(const char* what) {
+bool refused(const char* what, u32 a = 0) {
     static bool said = false;
-    if (!said) logf("stream", "%s: the game's own Vorbis code decodes it", what);
+    if (!said) logf("stream", "%s (%08X): the game's own Vorbis code decodes it", what, a);
     said = true;
     return false;
 }
@@ -427,40 +443,38 @@ bool refused(const char* what) {
 
 bool vorbisInverse(Ctx& c) {
     const u32 dec = c.r[3], vb = c.r[4];
-    if (!isMem1(dec) || !isMem1(vb) || !isMem1(c.r[5])) return refused("a state outside MEM1");
-    const u32 state = word(vb + 48), heap = word(dec + 8);  // everything below lies in the decoder's own heap
-    if (!isMem1(state) || !isMem1(heap) || !isMem1(heap + word(dec + 12))) return refused("a heap outside MEM1");
-    const u8* map = memPtr(c.r[5]);
+    if (!direct(dec, kDecoder) || !direct(vb, kBlock)) return refused("a decoder in paged memory", dec);
+    if (!direct(word(dec + 8), word(dec + 12))) return refused("a heap in paged memory", word(dec + 8));
+    const u32 state = word(vb + 48), packet = word(vb + 12), packetSize = word(vb + 20);
+    if (!direct(packet, packetSize + 16)) return refused("a packet in paged memory", packet);  // (the reader looks past its end)
+    const u8* map = at(c.r[5]);
     const u32 channels = word(word(state) + 4), mask = word(state + 84);
     const u8 *setup = ptrAt(word(state) + 28), *back = ptrAt(state + 80);
     const u32 w = word(vb + 28), n = be32(setup + 4 * w);
     if (channels < 1 || channels > kMaxChannels || be32(map) != 1 || !blockSizeOk(be32(setup)) || !blockSizeOk(be32(setup + 4)))
         return refused("channels, submaps or block sizes it does not know");
     const u32 floorNo = be32(map + 1028), residueNo = be32(map + 1092), type = be32(setup + 1312 + 4 * residueNo);
-    const u8* floor = memPtr(be32(memPtr(be32(back + 20)) + 4 * floorNo));
-    const u8* res = memPtr(be32(memPtr(be32(back + 24)) + 4 * residueNo));
+    const u8* floor = at(be32(at(be32(back + 20)) + 4 * floorNo));
+    const u8* res = at(be32(at(be32(back + 24)) + 4 * residueNo));
     if (be32(setup + 800 + 4 * floorNo) != 1 || (type != 1 && type != 2)) return refused("a floor or residue type it does not know");
-    const u8* resInfo = memPtr(be32(res));
+    const u8* resInfo = at(be32(res));
     const u32 begin = be32(resInfo), end = be32(resInfo + 4), group = be32(resInfo + 8), wide = type == 2 ? channels : 1;
     if (be32(floor + 1284) > kMaxPosts || begin > end || end > wide * n / 2 || !group || (end - begin) / group > kMaxPartitions ||
         (begin | group) % wide)
         return refused("floor or residue sizes it does not know");
-    static const float* const fromDb = [] {
-        static float table[256];
+    static float fromDb[256];
+    if (fromDb[255] == 0.f)  // (read as the guest does: it may page the table in, and take interrupts there)
         for (u32 i = 0; i < 256; i++) {
             const u32 v = rd32(kFromDb + 4 * i);
-            memcpy(&table[i], &v, 4);
+            memcpy(&fromDb[i], &v, 4);
         }
-        return table;
-    }();
 
-    st32(memPtr(vb + 36), n);  // pcmend
-    const u8* pack = memPtr(vb + 4);
-    Bits in = {ptrAt(vb + 12), be32(pack) * 8 + be32(pack + 4), be32(pack + 16) * 8};
+    st32(at(vb + 36), n);  // pcmend
+    Bits in = {at(packet), word(vb + 4) * 8 + word(vb + 8), packetSize * 8};
     s32 fit[kMaxChannels][kMaxPosts];
     bool curve[kMaxChannels], used[kMaxChannels];
     for (u32 ch = 0; ch < channels; ch++)
-        used[ch] = curve[ch] = floorPosts(in, floor, memPtr(be32(setup + 2848)), fit[ch]);
+        used[ch] = curve[ch] = floorPosts(in, floor, at(be32(setup + 2848)), fit[ch]);
     const u32 steps = be32(map + 1156);
     const auto pair = [&](u32 i, u32& m, u32& a) {
         m = be32(map + 1160 + 4 * i) % kMaxChannels;
@@ -524,12 +538,13 @@ bool vorbisInverse(Ctx& c) {
 }
 
 bool vorbisBlockin(Ctx& c) {
-    if (!isMem1(c.r[3]) || !isMem1(c.r[4])) return refused("a state outside MEM1");
+    if (!direct(c.r[3], 88) || !direct(c.r[4], kBlock)) return refused("a decoder in paged memory", c.r[3]);
+    if (!direct(word(c.r[3] + 4), 4)) return refused("a heap in paged memory", word(c.r[3] + 4));
     // the guest's loops go by psq_l/psq_st: plain floats in GQR0, 16-bit samples times 2^15 in GQR6
     if ((c.gqr[0] & 0x00070007u) || (c.gqr[6] & 0x3F07u) != 0x0F07u) return refused("GQR0 or GQR6 it does not know");
-    u8 *v = memPtr(c.r[3]), *vb = memPtr(c.r[4]);
-    const u8* vi = memPtr(be32(v));
-    const u8* setup = memPtr(be32(vi + 28));
+    u8 *v = at(c.r[3]), *vb = at(c.r[4]);
+    const u8* vi = at(be32(v));
+    const u8* setup = at(be32(vi + 28));
     const u32 channels = be32(vi + 4), mask = be32(v + 84);
     const s32 current = s32(be32(v + 20)), returned = s32(be32(v + 24));
     const u32 lW = be32(v + 36), w = be32(vb + 28);
@@ -592,12 +607,12 @@ bool vorbisBlockin(Ctx& c) {
 // It clears the decoder's heap first and writes nothing else than that heap and the decoder, so its result depends on
 // the headers and on the addresses. The words that hold an address are the ones that move with the decoder or its heap
 // between two results at different places.
-void vorbisHeaders(Ctx& c, GuestFn guest) {
-    constexpr u32 kDecoder = 0xF8, kOwn = 16;  // the first four words (malloc, free, heap, its size) are the caller's
+bool vorbisHeaders(Ctx& c, GuestFn guest) {
+    constexpr u32 kOwn = 16;  // the decoder's first four words (malloc, free, heap, its size) are the caller's
     struct Result {
         std::vector<u8> headers, image;  // image: the decoder, then its heap
-        u32 blockHeap, read;             // read: how far the packet reader went
-        u32 at[2];                       // decoder and heap
+        u32 blockHeap = 0, read = 0;     // read: how far the packet reader went
+        u32 from[2] = {};                // decoder and heap
         bool movable = false;
         std::vector<u32> pointers[2];    // offsets in image of the addresses in the decoder, in the heap
     };
@@ -605,31 +620,37 @@ void vorbisHeaders(Ctx& c, GuestFn guest) {
     static size_t next = 0;
 
     const u32 dec = c.r[3], data = c.r[4], size = c.r[5], blockHeap = c.r[6];
-    if (!isMem1(dec) || !isMem1(data) || size > 0x4000) return guest(c);
-    const u32 at[2] = {dec, word(dec + 8)}, heapSize = word(dec + 12) + 4;  // (a last word ends the heap: 0x7F609780)
-    if (!isMem1(at[1]) || heapSize > 0x80000 || !isMem1(at[1] + heapSize)) return guest(c);
-    const auto place = [&](u32 off) { return off < kDecoder ? memPtr(at[0] + off) : memPtr(at[1] + off - kDecoder); };
-
-    const std::vector<u8> headers(memPtr(data), memPtr(data) + size);
+    const u32 heap = direct(dec, kDecoder) ? word(dec + 8) : 0;
+    const u32 heapSize = heap ? word(dec + 12) + 4 : 0;  // (a last word ends the heap: 0x7F609780)
+    if (!heap || heapSize > 0x80000 || !direct(heap, heapSize) || size > 0x4000 || !direct(data, size)) {
+        guest(c);
+        return false;
+    }
+    const u32 to[2] = {dec, heap};
+    const auto place = [&](u32 off) { return at(off < kDecoder ? dec + off : heap + off - kDecoder); };
     const auto find = [&]() -> Result* {
         for (Result& k : kept)
-            if (k.blockHeap == blockHeap && k.image.size() == kDecoder + heapSize && k.headers == headers) return &k;
+            if (k.blockHeap == blockHeap && k.image.size() == kDecoder + heapSize && k.headers.size() == size &&
+                !memcmp(k.headers.data(), at(data), size))
+                return &k;
         return nullptr;
     };
     Result* r = find();
-    const bool same = r && r->at[0] == at[0] && r->at[1] == at[1];
+    const bool same = r && r->from[0] == to[0] && r->from[1] == to[1];
     if (r && (same || r->movable)) {
         memcpy(place(kOwn), &r->image[kOwn], kDecoder - kOwn);
         memcpy(place(kDecoder), &r->image[kDecoder], heapSize);
         for (u32 i = 0; i < 2 && !same; i++)
-            for (const u32 off : r->pointers[i]) st32(place(off), be32(&r->image[off]) + at[i] - r->at[i]);
+            for (const u32 off : r->pointers[i]) st32(place(off), be32(&r->image[off]) + to[i] - r->from[i]);
         st32(place(0x1C), data + r->read);
         c.r[3] = 1;
-        return;
+        return true;
     }
 
-    guest(c);  // takes interrupts: another stream's headers may come in between
-    if (c.r[3] != 1) return;
+    // Takes interrupts: another stream's headers may come in between, or a save state be loaded, which puts this stack
+    // back as it was (savestate.cpp): no object of the host heap may be on it here.
+    guest(c);
+    if (c.r[3] != 1) return false;
     r = find();
     std::vector<u8> image(kDecoder + heapSize);
     memcpy(&image[kOwn], place(kOwn), kDecoder - kOwn);
@@ -637,20 +658,25 @@ void vorbisHeaders(Ctx& c, GuestFn guest) {
     const u32 read = be32(&image[0x1C]) - data;
     st32(&image[0x1C], 0);
     if (!r) {
-        kept[next++ % std::size(kept)] = {headers, std::move(image), blockHeap, read, {at[0], at[1]}};
-        return;
+        r = &kept[next++ % std::size(kept)];
+        *r = {};
+        r->headers.assign(at(data), at(data) + size);
+        r->image = std::move(image);
+        r->blockHeap = blockHeap, r->read = read, r->from[0] = to[0], r->from[1] = to[1];
+        return false;
     }
-    if (r->at[0] == at[0] || r->at[1] == at[1]) return;  // tells nothing of the one that stayed
+    if (r->from[0] == to[0] || r->from[1] == to[1]) return false;  // tells nothing of the one that stayed
     std::vector<u32> pointers[2];
     for (u32 off = kOwn; off < image.size(); off += 4) {
         const u32 was = be32(&r->image[off]), is = be32(&image[off]);
         if (was == is) continue;
-        const u32 i = was - r->at[0] < kDecoder ? 0 : 1;
-        if (was - r->at[i] > (i ? heapSize : kDecoder) || is - was != at[i] - r->at[i]) return;  // not an address
+        const u32 i = was - r->from[0] < kDecoder ? 0 : 1;
+        if (was - r->from[i] > (i ? heapSize : kDecoder) || is - was != to[i] - r->from[i]) return false;  // not an address
         pointers[i].push_back(off);
     }
     for (u32 i = 0; i < 2; i++) r->pointers[i] = std::move(pointers[i]);
     r->movable = true;
+    return false;
 }
 
 }  // namespace rt
@@ -659,6 +685,9 @@ void vorbisHeaders(Ctx& c, GuestFn guest) {
 namespace rt {
 bool vorbisInverse(Ctx&) { return false; }
 bool vorbisBlockin(Ctx&) { return false; }
-void vorbisHeaders(Ctx& c, GuestFn guest) { guest(c); }
+bool vorbisHeaders(Ctx& c, GuestFn guest) {
+    guest(c);
+    return false;
+}
 }  // namespace rt
 #endif

@@ -5,7 +5,8 @@
 
 Cuts the decoder's recompiled functions out of the gen folder (build-switch/gen, see gen-game.sh), builds them with
 vorbis_test.cpp and vorbis_native.cpp, and has both decode the disc's music (.vsp), voices (.vdy) and movies (.vid):
-a sample of each, or everything (--all). --damage flips a bit in one packet out of eight.
+a sample of each, or everything (--all), with the flat VM region and with the paged one, the decoder in MEM1, in the VM
+region or in both. --damage flips a bit in one packet out of eight.
 """
 import argparse
 import os
@@ -43,7 +44,7 @@ def decoder_source(gen):
         if fn in seen:
             continue
         seen.add(fn)
-        body = bodies.get(fn + "_orig") or bodies[fn]
+        body = re.sub(r"^void \w+\(", "void %s(" % fn, bodies.get(fn + "_orig") or bodies[fn])  # another hook's: translated
         todo += re.findall(r"\b(f_[0-9A-F]{8})\(c\)", body)
         if fn in HOOKS:
             body = re.sub(r"^void \w+\(", "void %s_orig(" % fn, body)
@@ -127,12 +128,16 @@ def main():
             for s in streams(disc, args.all):
                 f.write(s)
         # the Switch's memory model, and the flags its game and runtime are built with (switch/CMakeLists.txt)
-        subprocess.run([os.environ.get("CXX", "clang++"), "-D__SWITCH__", "-std=c++20", "-O3", "-fwrapv", "-fno-math-errno",
-                        "-fno-strict-aliasing", "-w", "-I" + tmp, "-I" + os.path.join(ROOT, "src", "runtime"),
-                        os.path.join(tmp, "decoder.cpp"), os.path.join(ROOT, "switch", "tools", "vorbis_test.cpp"),
-                        os.path.join(ROOT, "src", "runtime", "vorbis_native.cpp"), "-o", os.path.join(tmp, "test")], check=True)
-        return subprocess.run([os.path.join(tmp, "test"), os.path.join(tmp, "image"), os.path.join(tmp, "streams")] +
-                              ["damage"] * args.damage).returncode
+        for vm in (["-DRL_NX_VM_FLAT"], []):
+            build = [os.environ.get("CXX", "clang++"), "-D__SWITCH__", "-DR2_GAME_GLRE64=1", *vm, "-std=c++20", "-O3", "-fwrapv",
+                     "-fno-math-errno", "-fno-strict-aliasing", "-w", "-I" + tmp, "-I" + os.path.join(ROOT, "src", "runtime"),
+                     os.path.join(tmp, "decoder.cpp"), os.path.join(ROOT, "switch", "tools", "vorbis_test.cpp"),
+                     os.path.join(ROOT, "src", "runtime", "vorbis_native.cpp"), "-o", os.path.join(tmp, "test")]
+            code = subprocess.run(build).returncode or subprocess.run(
+                [os.path.join(tmp, n) for n in ("test", "image", "streams")] + ["damage"] * args.damage).returncode
+            if code:
+                return code
+    return 0
 
 
 if __name__ == "__main__":

@@ -57,15 +57,40 @@ static bool streamNative() {
     }();
     return on;
 }
+// What decoded the streams, every 30 s at most: packets by the native code and by the game's, each with its mean time
+// (interrupts taken meanwhile included), and streams whose headers were copied or parsed.
+static struct {
+    u32 packets[2], headers[2];  // [0] the game's code, [1] native
+    u64 ticks[2], since;
+} s_stream;
+static void streamReport(u64 now) {
+    auto& s = s_stream;
+    if (!s.since || now < s.since) s.since = now;  // (a save state takes the clock back)
+    if (now - s.since < 30 * kTbClock) return;
+    const auto each = [&](int i) { return s.packets[i] ? double(s.ticks[i]) / s.packets[i] * 1e6 / double(kTbClock) : 0.0; };
+    logf("stream", "%.0f s: %u packets native (%.0f us each), %u by the game's code (%.0f us each); headers %u copied, %u parsed",
+         double(now - s.since) / double(kTbClock), s.packets[1], each(1), s.packets[0], each(0), s.headers[1], s.headers[0]);
+    s = {.since = now};
+}
 void hle_VorbisInverse(Ctx& c) {
-    if (!streamNative() || !vorbisInverse(c)) orig_VorbisInverse(c);
+    const u64 t0 = tbHostNow();
+    const bool native = streamNative() && vorbisInverse(c);
+    if (!native) orig_VorbisInverse(c);
+    const u64 t1 = tbHostNow();
+    s_stream.packets[native]++;
+    s_stream.ticks[native] += t1 - t0;
+    streamReport(t1);
 }
 void hle_VorbisBlockin(Ctx& c) {
-    if (!streamNative() || !vorbisBlockin(c)) orig_VorbisBlockin(c);
+    const u64 t0 = tbHostNow();
+    const bool native = streamNative() && vorbisBlockin(c);
+    if (!native) orig_VorbisBlockin(c);
+    s_stream.ticks[native] += tbHostNow() - t0;
 }
 void hle_VorbisHeaders(Ctx& c) {
-    if (streamNative()) vorbisHeaders(c, orig_VorbisHeaders);
-    else orig_VorbisHeaders(c);
+    const bool copied = streamNative() && vorbisHeaders(c, orig_VorbisHeaders);
+    if (!streamNative()) orig_VorbisHeaders(c);
+    s_stream.headers[copied]++;
 }
 
 // Hold B to skip a cutscene. Rebel Strike lets Start skip only some cutscenes (the launch

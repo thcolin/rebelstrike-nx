@@ -9,6 +9,6 @@ namespace rt {
 bool vorbisInverse(Ctx& c);  // 0x7F610EC0 mapping0_inverse(decoder r3, vorbis_block r4, vorbis_info_mapping0 r5)
 bool vorbisBlockin(Ctx& c);  // 0x7F60B080 vorbis_synthesis_blockin(vorbis_dsp_state r3, vorbis_block r4)
 // 0x7F6092E0 (decoder r3, headers r4, size r5, the block's heap r6): guest runs the first time a set of headers comes,
-// then its result is copied (the disc's 3,450 voice lines of a language share three sets)
-void vorbisHeaders(Ctx& c, GuestFn guest);
+// then its result is copied (the disc's 3,450 voice lines of a language share three sets); true: copied
+bool vorbisHeaders(Ctx& c, GuestFn guest);
 }  // namespace rt
