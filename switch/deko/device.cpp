@@ -345,8 +345,14 @@ void frame_stats(uint64_t presentNs) {
     const DescriptorStats d = descriptor_stats();
     // freeInside: freed memory malloc holds below its break (with heap_never_used_mib, what is still
     // allocatable); freeChunks: the free chunks it is in, whose growth over a session is fragmentation
-    SfaHeapStats heap;
-    sfa_heap_stats(&heap);
+    // Reading them visits every block of the heap with its lock held: 18 ms there (RogueLeaderNX, stage 190). So at the first
+    // report, then at one in ten; the others repeat the last figures and leave the heap lines out.
+    static SfaHeapStats heap;
+    static uint32_t reports = 0;
+    static double heapPresents = 0;
+    const bool freshHeap = reports++ % 10 == 0;
+    heapPresents += n;
+    if (freshHeap) sfa_heap_stats(&heap);
     dklog("frames %llu-%llu: %.1f presents/s; per present: frame fence %.2f ms, acquire %.2f ms, record %.2f ms, "
           "submit+present %.2f ms, longest %.2f ms, %.1f submits; command memory max %llu KiB/frame (%llu "
           "overflows), stream max %llu KiB/frame (%llu full); image heap %llu KiB in %llu chunks, blocks %llu KiB, "
@@ -368,34 +374,37 @@ void frame_stats(uint64_t presentNs) {
     // threads queue on each other's), sizes, and the top allocation sites. Resolve the sites with
     // aarch64-none-elf-addr2line -f -C -e debug/SFA-NX-HHMM.elf <address> (the build's own .elf).
     static uint64_t mallocsAtStats = 0, freesAtStats = 0;
-    char sites[8 * 32] = "";
-    size_t used = 0;
-    for (int k = 0; k < 8 && heap.topCount[k] != 0 && used < sizeof(sites); ++k) {
-        // each sample stands for sampleEvery allocations: print the estimated allocations per present
-        used += size_t(snprintf(sites + used, sizeof(sites) - used, " 0x%llx:%.1f",
-                                (unsigned long long)heap.topCaller[k],
-                                double(heap.topCount[k]) * heap.sampleEvery / n));
-    }
-    dklog("heap (dlmalloc): %.0f mallocs, %.0f frees per present; in use %zu MiB, footprint %zu MiB, free "
-          "inside %zu KiB in %zu chunks (top %zu KiB); allocation sites per present:%s",
-          double(heap.mallocCalls - mallocsAtStats) / n, double(heap.freeCalls - freesAtStats) / n,
-          heap.inUse >> 20, heap.footprint >> 20, heap.freeInside >> 10, heap.freeChunks, heap.topFree >> 10,
-          sites);
-    // Leak finder: callers ranked by how much more of their memory is live than at the first report
-    // (estimates from 1-in-64 samples). A caller that climbs report after report is the leak. It samples
-    // only with the - menu's Extra logging on (malloc_switch.c), so the line is printed only then.
-    if (__atomic_load_n(&sfa_log_extra_on, __ATOMIC_RELAXED)) {
-        char grow[8 * 40] = "";
-        used = 0;
-        for (int k = 0; k < 8 && heap.growBytes[k] > 0 && used < sizeof(grow); ++k) {
-            used += size_t(snprintf(grow + used, sizeof(grow) - used, " 0x%llx:+%lldK",
-                                    (unsigned long long)heap.growCaller[k], (long long)(heap.growBytes[k] >> 10)));
+    if (freshHeap) {
+        char sites[8 * 32] = "";
+        size_t used = 0;
+        for (int k = 0; k < 8 && heap.topCount[k] != 0 && used < sizeof(sites); ++k) {
+            // each sample stands for sampleEvery allocations: print the estimated allocations per present
+            used += size_t(snprintf(sites + used, sizeof(sites) - used, " 0x%llx:%.1f",
+                                    (unsigned long long)heap.topCaller[k],
+                                    double(heap.topCount[k]) * heap.sampleEvery / heapPresents));
         }
-        dklog("heap live: %llu MiB sampled live (%u samples dropped); growth since first report by caller:%s",
-              (unsigned long long)(heap.trackedLive >> 20), heap.trackDropped, grow);
+        dklog("heap (dlmalloc): %.0f mallocs, %.0f frees per present; in use %zu MiB, footprint %zu MiB, free "
+              "inside %zu KiB in %zu chunks (top %zu KiB); allocation sites per present:%s",
+              double(heap.mallocCalls - mallocsAtStats) / heapPresents, double(heap.freeCalls - freesAtStats) / heapPresents,
+              heap.inUse >> 20, heap.footprint >> 20, heap.freeInside >> 10, heap.freeChunks, heap.topFree >> 10,
+              sites);
+        // Leak finder: callers ranked by how much more of their memory is live than at the first report
+        // (estimates from 1-in-64 samples). A caller that climbs report after report is the leak. It samples
+        // only with the - menu's Extra logging on (malloc_switch.c), so the line is printed only then.
+        if (__atomic_load_n(&sfa_log_extra_on, __ATOMIC_RELAXED)) {
+            char grow[8 * 40] = "";
+            used = 0;
+            for (int k = 0; k < 8 && heap.growBytes[k] > 0 && used < sizeof(grow); ++k) {
+                used += size_t(snprintf(grow + used, sizeof(grow) - used, " 0x%llx:+%lldK",
+                                        (unsigned long long)heap.growCaller[k], (long long)(heap.growBytes[k] >> 10)));
+            }
+            dklog("heap live: %llu MiB sampled live (%u samples dropped); growth since first report by caller:%s",
+                  (unsigned long long)(heap.trackedLive >> 20), heap.trackDropped, grow);
+        }
+        mallocsAtStats = heap.mallocCalls;
+        freesAtStats = heap.freeCalls;
+        heapPresents = 0;
     }
-    mallocsAtStats = heap.mallocCalls;
-    freesAtStats = heap.freeCalls;
     static uint64_t entryFlushesAtStats = 0;
     static uint64_t fenceBatchesAtStats = 0;
     dklog("GPFIFO: at most %u entries per kickoff, %llu early flushes (128 entries pending), %llu list splits "
