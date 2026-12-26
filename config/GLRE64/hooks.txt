@@ -50,6 +50,22 @@ hle     HudElementDraw
 # engine glows) stay screen-position sprites (hle_game_glre64.cpp, gfx/gx_bridge.cpp: hud2D)
 hle     HudPanels
 
+# Wide view: the map cell loop's iterator passes over cells outside the map (hle_game_glre64.cpp). Not "abi": it
+# reads its caller's r21
+hle     TileCellNext
+
+# Wide view: the views' map span tables get room for the rows a wider view crosses (R2_SPAN_SCALE, hle_game_glre64.cpp)
+hle     ViewMapRows
+abi     ViewMapRows
+
+# Wide view: the level's GPU ring is made larger, in MEM1's extension, with room past its end (R2_RING, hle_game_glre64.cpp)
+hle     GpuRingCreate
+hle     GpuRingDestroy
+
+# Boot crash: the boot GX FIFO's memory goes to the VM only after the switch to the new FIFO; the GPU wait in between wrote
+# commands over the VM's frame records (hle_game_glre64.cpp)
+hle     GfxFifoSetup
+
 # Language: R2_LANGUAGE picks the text and voices the USA disc carries (hle_game_glre64.cpp)
 hle     LanguageInit
 

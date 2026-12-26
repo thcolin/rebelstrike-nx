@@ -141,6 +141,159 @@ static void hudEdgesFrame() {
                          !(lines > 0 && lines < 400));
 }
 
+// The renderer's matrix streams (0x7F3A93B4) fill 4 KiB halves of the locked cache and DMA them out whole
+// (0x7F3A9570) into the level's GPU ring, a buffer of the main heap. A stream object: +0xC its reservation in the
+// ring, +0x14 the reservation's end. When the ring is nearly full the reservation is cut to the space left but the
+// streams' slots are not, so in a heavy frame a store ran past the ring's end into the next heap block's header, and
+// the game's per-frame heap walk followed a matrix float as a pointer (Triumph of the Rebellion with the wide view).
+// Such a store is cut at the ring's end. The ring object (0x8000AAB0, at r13 - 0x7FE0): +0x34 base, +0x44 size, +0x40
+// the size in use: 0x8000A7A4 lends the ring's last bytes to another user until 0x8000A824 takes them back.
+// Red Three also reads the stream object from r31 here. Our generated code keeps r31 in a local across this call
+// (c.r[31] is stale), so this goes by the store's address and return address alone. R2_NO_RING_CLAMP=1: as before.
+// The ring now lives in MEM1's extension with a pad after it (hle_GpuRingCreate): the cut is for stores past the pad.
+static constexpr u32 kRingObjPtr = 0x800A88A0u - 0x7FE0u;
+static constexpr u32 kStreamFlushLr = 0x7F3A95DCu;  // the store of 0x7F3A9570
+// A header in guest memory, so save states carry it: +0 the heap block the game made for the ring, +4 kRingMagic
+static constexpr u32 kRingHdr = 0x80000000u + kMem1Size, kRingExtBase = kRingHdr + 0x20u;
+static constexpr u32 kRingMagic = 0x52335247u;  // "R3RG"
+static constexpr u32 kRingPad = 0x4000u;
+struct GpuRing { u32 lo = 0, hi = 0, use = 0, pad = 0; };  // physical; use: the end of the part in use
+static bool gpuRing(GpuRing& r) {
+    const u32 ring = rd32(kRingObjPtr);
+    // (the object is in the VM heap: read only when its page is mapped, which never runs the game's pager)
+    if (!(ring - 0x80000000u < kMem1Size - 0x48u) && !(isVm(ring) && vmMapped(ring) && vmMapped(ring + 0x47))) return false;
+    const u32 base = rd32(ring + 0x34), size = rd32(ring + 0x44), use = rd32(ring + 0x40);
+    if (base - 0x80000000u >= kMem1Mapped || (base & 0x1F) || !size || (size & 0x7FF) || size > kMem1Size) return false;
+    r.lo = base & 0x01FFFFFFu;
+    r.hi = r.lo + size;
+    r.use = use && use < size ? r.lo + use : r.hi;
+    r.pad = base == kRingExtBase ? kRingPad : 0;
+    return true;
+}
+
+// How much of a locked cache DMA store of `bytes` to `mem` is done (cpu.cpp)
+u32 lockedCacheStoreLimit(u32 mem, u32 bytes) {
+    static const bool off = envFlag("R2_NO_RING_CLAMP");
+    GpuRing r;
+    if (off || !gpuRing(r)) return bytes;
+    const u32 p = mem & 0x01FFFFFFu;
+    const bool lent = curCtx().lr == kStreamFlushLr && r.use < r.hi;  // (the bytes lent out are not the streams')
+    const u32 end = lent ? r.use : r.hi + r.pad;
+    if (p < r.lo || p >= r.hi + r.pad || p + bytes <= end) return bytes;
+    const u32 kept = p < end ? end - p : 0;
+    static int n = 0;
+    if (n++ < 20)
+        logf("ring", "locked cache store to %08X (%X bytes, lr %08X) cut to %X: GPU ring %08X-%08X, in use to %08X", mem, bytes,
+             curCtx().lr, kept, r.lo, r.hi, r.use);
+    return kept;
+}
+
+// The ring's size comes from the level, for the game's 4:3 view; the matrix streams store whole 4 KiB blocks before they
+// check for its end. It is moved to MEM1's 8 MiB extension (kMem1Ext, which no Rebel Strike code uses), twice the level's
+// size and with a pad after it that the game is never told about. The game's heap keeps a 4 KiB block in its place, which
+// it gets back to free. R2_RING=off: the game's own ring.
+static bool ringExt() {
+    static const bool on = [] {
+        const char* e = getenv("R2_RING");
+        return !(e && (!strcmp(e, "off") || !strcmp(e, "0")));
+    }();
+    return on;
+}
+
+// 0x8000AAB0 (size r3), from the level load 0x7F313448; interrupts off, as the original turns them on at its end
+void hle_GpuRingCreate(Ctx& c) {
+    constexpr u32 kCap = (kMem1Ext - 0x20u - kRingPad) & ~0x7FFu;
+    const u32 lr = c.lr, size = c.r[3], bigger = std::min(size * 2, kCap) & ~0x7FFu;
+    if (!ringExt() || !size || size > kMem1Size / 2 || (size & 0x1F) || bigger < size) return orig_GpuRingCreate(c);
+    f_80022F20(c);  // OSDisableInterrupts
+    const u32 msr = c.r[3];
+    c.r[3] = 0x1000u;
+    c.lr = lr;
+    orig_GpuRingCreate(c);
+    const u32 ring = rd32(kRingObjPtr);
+    const u32 block = ring - 0x80000000u < kMem1Size - 0x78u || isVm(ring) ? rd32(ring + 0x34) : 0;
+    if (!block) fatal("GPU ring not made (object %08X)", ring);  // (the game would have no ring either)
+    wr32(kRingHdr, block);
+    wr32(kRingHdr + 4, kRingMagic);
+    // the ring as 0x8000A744 resets it, at the new base
+    for (u32 at : {0x34u, 0x38u, 0x3Cu}) wr32(ring + at, kRingExtBase);
+    wr32(ring + 0x40, bigger);
+    wr32(ring + 0x44, bigger);
+    if (u8* h = physPtr(kRingExtBase, bigger + kRingPad)) memset(h, 0, bigger + kRingPad);
+    c.r[3] = msr;
+    c.lr = lr;
+    f_80022F48(c);  // OSRestoreInterrupts
+    c.lr = lr;
+    static int logged = 0;
+    if (logged++ < 64) logf("ring", "GPU ring %08X-%08X (the game's size %X)", kRingExtBase, kRingExtBase + bigger, size);
+}
+
+// 0x8000AB4C, at the level's end: frees +0x34, so the heap's own block goes back there first
+void hle_GpuRingDestroy(Ctx& c) {
+    const u32 lr = c.lr;
+    f_80022F20(c);  // OSDisableInterrupts (the original turns them off itself, then back to off)
+    const u32 msr = c.r[3], ring = rd32(kRingObjPtr);
+    if ((ring - 0x80000000u < kMem1Size - 0x78u || isVm(ring)) && rd32(ring + 0x34) == kRingExtBase) {
+        if (rd32(kRingHdr + 4) != kRingMagic) fatal("GPU ring in the extension without its heap block");
+        wr32(ring + 0x34, rd32(kRingHdr));
+        wr32(kRingHdr + 4, 0);
+    }
+    c.lr = lr;
+    orig_GpuRingDestroy(c);
+    c.r[3] = msr;
+    c.lr = lr;
+    f_80022F48(c);  // OSRestoreInterrupts
+    c.lr = lr;
+}
+
+// The per-frame loop 0x7F35DEF0 walks the map cells under the view: its iterator TileCellNext (0x7F35F294) steps a frustum
+// outline rasterised over the map and returns each cell's column and row in the words r3 and r4 point to. Nothing clamps
+// them to the map: with a wide view a row past it was read as a tile type, and the type record past its table followed as
+// a pointer ("guest read of unmapped address 3F800000" in versus Death Star Rampage). Cells outside the map are passed
+// over, as cells of no type (31) are. R2_NO_CELL_CLAMP=1: as before.
+static constexpr u32 kTileLoopRet = 0x7F35E2A0u;  // (the iterator's only call)
+void hle_TileCellNext(Ctx& c) {
+    static const bool off = envFlag("R2_NO_CELL_CLAMP");
+    const u32 map = c.r[21];  // the loop's map descriptor: +0x30 width, +0x34 height
+    const auto readable = [](u32 a) { return a - 0x80000000u < kMem1Size - 0x40u || (isVm(a) && vmMapped(a) && vmMapped(a + 0x3B)); };
+    if (off || c.lr != kTileLoopRet || !readable(map)) return orig_TileCellNext(c);
+    const s32 w = s32(rd32(map + 0x30)), h = s32(rd32(map + 0x34));
+    if (w <= 0 || h <= 0 || w > 0x1000 || h > 0x1000) return orig_TileCellNext(c);
+    const u32 lr = c.lr, colAt = c.r[3], rowAt = c.r[4];
+    u32 args[6];
+    for (int i = 0; i < 6; i++) args[i] = c.r[3 + i];
+    for (int n = 0;; n++) {
+        for (int i = 0; i < 6; i++) c.r[3 + i] = args[i];
+        c.lr = lr;
+        orig_TileCellNext(c);
+        if (c.r[3] == 0 || n > 0x10000) return;
+        const s32 col = s32(rd32(colAt)), row = s32(rd32(rowAt));
+        if (col >= 0 && col < w && row >= 0 && row < h) return;
+        static int logged = 0;
+        if (logged++ < 3) logf("wide", "map cell (%d, %d) outside the %dx%d map (%08X) passed over", col, row, w, h, map);
+    }
+}
+
+// At level load 0x7F35CCE4 asks ViewMapRows (0x7F20C4CC) how many map rows a view's outline can cross with the game's own
+// field of view, and sizes each view's span table by it (+0xD0, its rows at +0xCC, one heap block for all the views). The
+// rasteriser 0x7F35D950 writes a row for each the outline crosses and never reads +0xCC: a wider view wrote over the data
+// after its table. That one caller gets R2_SPAN_SCALE times the rows (8; 1: as the game); the others the game's answer.
+// "abi" in hooks.txt: reads and writes no more than the translated body.
+void hle_ViewMapRows(Ctx& c) {
+    static const u32 scale = [] {
+        const char* e = getenv("R2_SPAN_SCALE");
+        const int v = e ? atoi(e) : 8;
+        return u32(v >= 1 && v <= 32 ? v : 8);
+    }();
+    const bool sizing = c.lr == 0x7F35CD9Cu;
+    orig_ViewMapRows(c);
+    const u32 rows = c.r[3];
+    if (!sizing || rows - 1 >= 0x4000) return;
+    c.r[3] = rows * scale;
+    static int logged = 0;
+    if (logged++ < 64) logf("wide", "map span tables: %u rows a view (the game's %u x %u)", rows * scale, rows, scale);
+}
+
 void hleFrame() {
     unlocksFrame();
     hangarFrame();
@@ -321,6 +474,11 @@ void hle_ViewportAspect(Ctx& c) {
     const double display = s_displayAspect.load(std::memory_order_relaxed);
     const double aspect = c.f[1];
     const u32 lines = pictureLines(aspect);
+    // Aurora draws the frame for those lines too (its letterbox factor; gx_bridge.cpp
+    // pictureLinesInOrder). With the VI off, a camera of the 4:3 aspect is a full picture's;
+    // others that tell nothing (a render-to-texture view's) leave them as they were.
+    if (lines) gfx::notePictureLines(lines);
+    else if (std::abs(aspect / (4.0 / 3.0) - 1.0) < 0.01) gfx::notePictureLines(480);
     if (gameCulling || display < 4.0 / 3.0 + 0.01 || !(aspect > 0.5 && aspect < 8.0)) return;
     // The picture's shape as the game draws it: 4:3, or in a letterboxed frame (the 304-line
     // cinematics, the turn-around at a map's edge) 4:3 stretched by 480 / lines, which Aurora
@@ -866,6 +1024,69 @@ static void hle_StreamReadDone(Ctx& c) {
     c.lr = lr;
     f_7F3E80A0(c);
     if (early && rd32(stream + 0x40) == kOurStop) wr32(stream + 0x40, 0);
+}
+
+// The front end's graphics FIFO switch (0x7F3B7324, FIFO size r3, from 0x7F313584 about 13 s
+// into the boot): the game hands the boot FIFO's memory (GXGetFifoBase(GXGetCPUFifo()), 0x10200
+// bytes) to its virtual memory as a fourth pool of frames (0x80007754, which writes the pool's
+// frame records into the last 0x1760 bytes of that memory) and only then moves the CPU and GP
+// to a new FIFO (0x7F3B7528). In between, 0x7F3B7528 waits for the GPU (0x80009E08: a draw done
+// and a flush through the old FIFO), and those commands land wherever the old FIFO's write
+// pointer is. When that is on the records (about half of the boots at one window size, where the
+// write pointer sat 12 bytes into a burst; never in 11 boots with other offsets), a record's
+// frame became 0: the pager later mapped the loader's output page 0x7E549000 to physical page 0,
+// the inflate wrote 172.0 over OSCurrentContext (0x800000D4), and the next interrupt saved
+// the registers to 0x432C0000 ("guest write of unmapped address 432C0000", v0.3). The memory now
+// goes to the VM after the switch, when nothing writes there any more.
+void hle_GfxFifoSetup(Ctx& c) {
+    // the original's frame (stwu -0x10, r30 r31 at +8, LR at +0x14), for backtraces
+    const u32 lr = c.lr, sp = c.r[1];
+    c.r[1] = sp - 0x10;
+    wr32(c.r[1], sp);
+    wr32(c.r[1] + 8, c.r[30]);
+    wr32(c.r[1] + 0xC, c.r[31]);
+    wr32(sp + 4, lr);
+    u32 size = c.r[3];
+    c.lr = 0x7F3B7340u;
+    f_7F6360A0(c);  // GXGetCPUFifo
+    wr32(c.r[13] - 0x7AE0, c.r[3]);
+    c.lr = 0x7F3B734Cu;
+    f_7F635D44(c);  // GXGetFifoBase
+    const u32 oldBase = c.r[3];
+    constexpr u32 kFifoState = 0x7F840000u - 0x7ED4u;  // the new FIFO object
+    c.r[3] = kFifoState, c.r[4] = 0x80;
+    c.lr = 0x7F3B7364u;
+    f_8003D410(c);
+    c.r[3] = 0x7F840000u - 0x7E54u, c.r[4] = 0x80;
+    c.lr = 0x7F3B7374u;
+    f_8003D410(c);
+    size = (size + 0x1F) & ~0x1Fu;
+    c.r[3] = size + 0x40, c.r[4] = 0xE;
+    c.lr = 0x7F3B7388u;
+    f_80004330(c);  // the new FIFO's memory
+    const u32 mem = c.r[3];
+    wr32(c.r[13] - 0x7ADC, mem);
+    c.r[3] = kFifoState, c.r[4] = mem, c.r[5] = size;
+    c.lr = 0x7F3B73A0u;
+    f_7F6357F8(c);  // GXInitFifoBase
+    c.r[3] = kFifoState, c.r[4] = size - 0x4000, c.r[5] = size - 0x10000;
+    c.lr = 0x7F3B73B0u;
+    f_7F6358D4(c);  // watermarks
+    c.r[3] = kFifoState;
+    c.lr = 0x7F3B73B8u;
+    f_7F3B7528(c);  // waits for the GPU, then the CPU and GP use the new FIFO
+    // (moved here from before the FIFO setup)
+    static int logged = 0;
+    if (logged++ < 4) logf("game", "boot FIFO %08X+10200 goes to the VM after the switch to %08X", oldBase, mem);
+    c.r[3] = oldBase, c.r[4] = 0x10200;
+    c.lr = 0x7F3B7358u;
+    f_80007754(c);
+    wr32(c.r[13] - 0x7AD8, size);
+    wr32(c.r[13] - 0x7AD0, 1);
+    c.r[30] = rd32(c.r[1] + 8);
+    c.r[31] = rd32(c.r[1] + 0xC);
+    c.r[1] = sp;
+    c.lr = lr;
 }
 
 void hleInit() {

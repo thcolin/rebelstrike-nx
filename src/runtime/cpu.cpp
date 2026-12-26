@@ -322,6 +322,10 @@ std::string traceRing(int n) {
 // ---------------------------------------------------------------------------------------
 // Special purpose registers
 // ---------------------------------------------------------------------------------------
+#if defined(R2_GAME_GLRE64)
+u32 lockedCacheStoreLimit(u32 mem, u32 bytes);  // hle_game_glre64.cpp
+#endif
+
 namespace {
 u32 s_spr[1024];
 u64 s_tbOffset = 0;  // guest TB = host TB + offset (TBL/TBU writes)
@@ -333,12 +337,15 @@ void lockedCacheDma() {
     const u32 mem = u & ~0x1Fu;
     const u32 lc = l & ~0x1Fu;
     const bool load = (l >> 4) & 1;
-    const u32 bytes = lines * 32;
+    u32 bytes = lines * 32;
     RlPmScope pmTimer(RLPM_LC_DMA);  // RL-NX: PERF LOG - time and bytes of locked cache DMA
     rl_pm.lcDmaBytes += bytes;
     // MEM_ADDR is physical; LC_ADDR is the locked cache's effective address (0xE00xxxxx).
     u8* lcp = hp(kLockedCache + (lc & (kLockedCacheSize - 1)));  // RL-NX: hp covers the Switch locked cache
     if ((lc & (kLockedCacheSize - 1)) + bytes > kLockedCacheSize) fatal("locked cache DMA past the cache: lc=%08X len=%u", lc, bytes);
+#if defined(R2_GAME_GLRE64)
+    if (!load) bytes = lockedCacheStoreLimit(mem, bytes);
+#endif
     u8* mp = physPtr(mem, bytes);
     if (!mp) fatal("locked cache DMA to unmapped memory %08X (len %u)", mem, bytes);
     if (load) memcpy(lcp, mp, bytes);

@@ -9,7 +9,7 @@ GEN="${1:?usage: switch/tools/hot_test.sh <gen dir> <main.dol> [check | time] [r
 export HOT_TEST_DOL="${2:?main.dol}"
 OUT="${TMPDIR:-/tmp}/hot_test"
 mkdir -p "$OUT"
-HOOKS=$(awk '$1 == "abi" { print toupper($2) }' config/GLRE64/hooks.txt)
+HOOKS=$(awk '$1 == "abi" && $2 !~ /[^0-9A-Fa-f]/ { print toupper($2) }' config/GLRE64/hooks.txt)
 FLAGS=(-std=c++20 -O3 -D__SWITCH__ -fno-strict-aliasing -fwrapv -fno-math-errno -fno-stack-protector -w
        -Iswitch/include -Isrc/runtime -Isrc/common "-I$GEN" -include "$OUT/hooks.h")
 # hooks.h: what the funcs.h of an older gen lacks. hle_hot.cpp (HOT) gets counted_<address> for the recompiled bodies, so

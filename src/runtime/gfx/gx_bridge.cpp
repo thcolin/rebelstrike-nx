@@ -1410,8 +1410,10 @@ struct CopyDest {
     u32 fmt = 0;           // its copy format (copyFormat)
     u64 hash = 0;          // of those bytes in guest memory, at the last copy
     u64 checked = ~0ull;   // frame of the last comparison
+    bool widePicture = false;  // the last copy: a pass drawn with a camera the game widened (widePassCopied)
 };
 std::unordered_map<u32, CopyDest> s_copyDests;
+bool widePassCopied(u32 left, u32 top, u32 w, u32 h, bool clear);  // (below, with screenSpace2D)
 std::unordered_set<u32> s_dispDests;  // display copy (XFB) destinations: their memory says nothing
 
 // RL-NX: R2_STATS - what a frame's draws and texture binds actually did. This is the measurement the bug
@@ -1861,6 +1863,7 @@ void prepareCopy(u32 cp) {
         const u8* mem = physPtr(dest, d.bytes);
         d.hash = mem ? XXH3_64bits(mem, d.bytes) : 0;
         d.checked = s_frames;
+        d.widePicture = widePassCopied(left, top, w, h, (cp >> 11) & 1);
     }
     aur(GX_AURORA_LOAD_COPY_SRC);
     fifo::write_u32(left);
@@ -2450,6 +2453,193 @@ void targetingOutlineEnd() {
     for (const TcMtxRestore& r : s_tcMtxRestore) xfLoad(r.addr, r.w, 8);
     s_tcMtxRestore.clear();
 }
+
+// The Y-wing's bomb sight (cockpit view, bombs): an overhead camera drawn into a 376x188 viewport
+// at the EFB's corner, copied (A8, read back through palettes for its tint, then RGB565 at
+// 0x0113CA80) and shown on a 2D quad (identity projection) in a frame of
+// the cockpit. That camera goes through the camera update, so with "Draw the whole wide view" the
+// game widened it like the scene's (aspect 2.5 -> 3.5556 at 1.9:1): the copy holds a view k times
+// wider than at 4:3, and the game's frame around the quad is k times wider too. Aurora's 4:3 layout
+// for 2D kept the quad at its 4:3 width in the middle of that frame (x 430-895 of 1280 in a frame
+// 345-1005), which also squeezed the wider view into it. A 2D draw showing a copy of a pass drawn
+// with a camera the game widened is part of the widened picture: screen space, stretched with the
+// screen as that camera was (gx_frame_53843 draw #7966, 69408 #6233). 4:3 is unchanged (no camera
+// is widened there). R2_NO_WIDE_PICTURE_SS=1: the old 4:3 layout.
+struct WidePass {
+    bool on = false;
+    u64 frame = 0;
+    float left = 0.f, top = 0.f, w = 0.f, h = 0.f;  // the pass's viewport (EFB pixels)
+};
+WidePass s_widePass;
+
+// A draw into a render-to-texture viewport (narrower than the 512/640 frame) with a perspective
+// projection whose aspect is one the game widened (hle_ViewportAspect): remembered for the copy
+// of that viewport.
+void noteWidePass() {
+    if (!s_projKnown || !s_vpKnown || s_xfProj[6] != 0) return;
+    const float w = 2.f * std::abs(asFloat(s_xfVp[0])), h = 2.f * std::abs(asFloat(s_xfVp[1]));
+    if (w >= 400.f || w < 16.f || h < 16.f) return;
+    const float left = asFloat(s_xfVp[3]) - 342.f - w * 0.5f, top = asFloat(s_xfVp[4]) - 342.f - h * 0.5f;
+    if (s_widePass.on && s_widePass.frame == s_frames && s_widePass.left == left && s_widePass.top == top &&
+        s_widePass.w == w && s_widePass.h == h)
+        return;
+    // (the list is looked at once per projection and list change)
+    static u32 lastP0 = 0, lastP2 = 0, lastGen = ~0u;
+    static bool lastWide = false;
+    const u32 gen = widenedAspectsGen();
+    if (s_xfProj[0] != lastP0 || s_xfProj[2] != lastP2 || gen != lastGen) {
+        lastP0 = s_xfProj[0], lastP2 = s_xfProj[2], lastGen = gen;
+        lastWide = false;
+        const float p0 = asFloat(s_xfProj[0]), p2 = asFloat(s_xfProj[2]);
+        if (p0 != 0.f && std::isfinite(p0) && std::isfinite(p2)) {
+            const float aspect = std::abs(p2 / p0);
+            float list[8];
+            u32 count = 0;
+            widenedAspects(list, count);
+            for (u32 i = 0; i < count && !lastWide; i++) lastWide = std::abs(aspect / list[i] - 1.f) < 0.002f;
+        }
+    }
+    if (lastWide) s_widePass = {true, s_frames, left, top, w, h};
+}
+
+// A texture copy: whether its source is the pass noteWidePass saw this frame. A clearing copy
+// ends that pass (the bomb sight copies it twice: A8 without clearing, RGB565 with).
+bool widePassCopied(u32 left, u32 top, u32 w, u32 h, bool clear) {
+    const WidePass& p = s_widePass;
+    const bool wide = p.on && p.frame == s_frames && std::abs(float(left) - p.left) <= 2.f &&
+                      std::abs(float(top) - p.top) <= 2.f && std::abs(float(w) - p.w) <= 2.f &&
+                      std::abs(float(h) - p.h) <= 2.f;
+    if (wide && clear) s_widePass.on = false;
+    return wide;
+}
+
+// The draw samples (directly, not through a palette) a copy widePassCopied marked
+bool widePictureDraw() {
+    if ((s_bp[0x00] & 0xF) == 0) return false;  // no texture coordinates: nothing sampled
+    const u32 stages = ((s_bp[0x00] >> 10) & 0xF) + 1;
+    for (u32 s = 0; s < stages; s++) {
+        const u32 order = s_bp[0x28 + s / 2] >> (12 * (s & 1));
+        if (!((order >> 6) & 1)) continue;  // stage samples no texture
+        const u32 base = texRegBase(order & 7);
+        if (isPalette((s_bp[base + 0x08] >> 20) & 0xF)) continue;
+        const u32 addr = (s_bp[base + 0x14] & 0x1FFFFF) << 5;
+        const auto it = s_copyDests.find(addr);
+        if (it == s_copyDests.end() || !it->second.widePicture) continue;
+        static u32 logged[8] = {};
+        static u32 nLogged = 0;
+        if (nLogged < 8 && std::find(logged, logged + nLogged, addr) == logged + nLogged) {
+            logged[nLogged++] = addr;
+            logf("wide", "2D showing the %ux%u copy at %08X of a pass drawn with a widened camera (bomb sight): "
+                 "stretched with the screen", it->second.w, it->second.h, addr);
+        }
+        return true;
+    }
+    return false;
+}
+
+// The bomb sight's frame is part of a cockpit model drawn after the picture with the scene's
+// camera (one model matrix, its origin 0.24 in front of the camera). The side unit's top and
+// bottom arms reach behind the frame and end 0.251 deep, past the frame's rounded inner corners
+// (0.235 deep). The picture is 2D and writes no depth, so those arm ends were drawn over it:
+// a chip out of the picture's top-left and bottom-left corners, both players (a versus match,
+// gx_frame_6570 draws #7406/#7407/#7420, x 1103-1246 at 4096 wide, over picture #7401). The
+// widened picture now also writes the depth of a screen at the model's origin: the frame in
+// front of it still covers the picture's edges, the arms behind it no longer show. 4:3 is
+// unchanged. R2_NO_WIDE_PICTURE_DEPTH=1: the old look. R2_WIDE_PICTURE_DEPTH=<d>: the screen
+// d in front of the camera instead of 0.24.
+// The 0.24 is not fixed: it is where the first 3D draw after the picture (the frame's model)
+// had its origin the frame before. The frame and the arms are tubes centered on that model's
+// z = 0 plane (gx_frame_6570: every vertex of #7402-#7424 logged lies within 0.0107 of it), so
+// the screen sits there whatever the ship or cockpit placement. A model inside the near plane or
+// farther than 1 (no cockpit part, for example a menu's 3D) gives no screen: the picture is
+// drawn as before. So does a picture with no 3D after it, and the sight's first frame.
+// Not on the z = 0 plane itself but a little in front of it (model z -0.0039, 0.2357 here): the
+// top and bottom arms' tubes (y +-0.0815, radius 0.007) dip below the frame's inner edge and
+// over the picture's top and bottom rows where they are 0.2366 deep or more (model z -0.0031),
+// right at the plane, so a screen at 0.24 left them showing: a light sliver with a dark notch
+// along the picture's top and bottom edges from the left corners (5120x2160,
+// gx_frame_13110 #6350-#6368 over picture #6346; about a pixel at the GameCube's 224 lines, 6 at
+// 2160). The frame itself (#6370-#6411) lies between model z -0.0168 and -0.0047 (0.2348), and the
+// buttons in front of that, so they stay in front. The arm ends behind (0.248 deep and more)
+// stay hidden.
+constexpr float kWideScreenModelZ = -0.0039f;
+bool s_widePictureNow = false;  // this draw is a widened picture (screenSpace2D)
+bool s_perspKnown = false;      // the last perspective projection's depth terms
+float s_perspP4 = 0.f, s_perspP5 = 0.f;
+bool s_widePictureAwait = false;  // the next 3D draw's model gives the screen's distance
+float s_wideFrameDist = 0.f;      // that distance, and the frame it was seen in
+u64 s_wideFrameDistFrame = ~0ull;
+
+bool widePictureDepthBegin() {
+    static const bool off = envFlag("R2_NO_WIDE_PICTURE_DEPTH");
+    // (a BP mask the game set for its next write would be used up by ours: left alone then)
+    if (off || !s_widePictureNow || !s_perspKnown || !s_projKnown || s_xfProj[6] == 0 || s_bpMask != 0xFFFFFF)
+        return false;
+    static const float fixedDist = [] {
+        const char* e = getenv("R2_WIDE_PICTURE_DEPTH");
+        return e ? std::max(float(atof(e)), 0.f) : 0.f;
+    }();
+    s_widePictureAwait = true;
+    const bool seen = s_wideFrameDistFrame != ~0ull && s_frames - s_wideFrameDistFrame <= 2;
+    const float dist = fixedDist > 0.f ? fixedDist : seen ? s_wideFrameDist : 0.f;
+    if (!(dist > 0.f && dist <= 1.f)) return false;
+    // GX depth of a point that far in front of the camera: 1 + (p4 z + p5) / -z with z = -dist.
+    // Orthographic (w = 1): 1 + p4 z + p5, so p4 = 0 and p5 = depth - 1 put the quad there.
+    const float depth = 1.f + (s_perspP4 * -dist + s_perspP5) / dist;
+    if (!(depth > 0.f && depth < 1.f)) return false;
+    const u32 p4 = s_xfProj[4], p5 = s_xfProj[5];
+    s_xfProj[4] = asBits(0.f);
+    s_xfProj[5] = asBits(depth - 1.f);
+    sendProjection();
+    s_xfProj[4] = p4;
+    s_xfProj[5] = p5;
+    bpFull((0x40u << 24) | 0x1Fu);  // depth: compare always, write
+    static float logged = 0.f;
+    static int logs = 0;
+    if (dist != logged && logs < 4 && ++logs) {
+        logged = dist;
+        logf("wide", "bomb sight picture: writes the depth of a screen %g in front of the camera (%g)%s", dist, depth,
+             fixedDist > 0.f ? " (R2_WIDE_PICTURE_DEPTH)" : "");
+    }
+    return true;
+}
+
+void widePictureDepthEnd() {
+    sendProjection();
+    bpFull((0x40u << 24) | (s_bp[0x40] & 0xFFFFFF));
+}
+#else
+bool widePassCopied(u32, u32, u32, u32, bool) { return false; }
+#endif
+
+// Rebel Strike's HUD halos (the soft glow over the radar, the weapon box, the shield ring and the
+// wingman D-pad, brightest while they flash). Each panel builds its halo once, the first time it
+// is drawn in a mission (0x7F59F34C: no texture yet; 0x7F59F2D4 ... 0x7F59ED78): its pieces are
+// drawn at their 4:3 place with colour writes off and alpha on, the rectangle around them is
+// copied as A8 (radar: 160x108 at (346, 18); D-pad: 72x80 at (32, 26)) and blurred in two passes.
+// From then on the copy is drawn over the panel as an additive quad at that rectangle's place.
+// The build's pieces went to Aurora as HUD 2D like the panel's every-frame ones: 1 / k narrower
+// and moved to the screen's edge, while the copy reads the rectangle where the game laid it out.
+// At 1.9:1 the D-pad's halo held the cross squeezed to 70% with its left tip cut off, and showed
+// as an orange tint with a hard left edge beside the D-pad (gx_frame_9904: the quad's edge
+// at x 180 of 4096, the halo's middle at 261 instead of the cross's 371); the radar's sat in the
+// right part of its ring. Those draws now go as screen space: where the copy is read. Colour
+// writes are off, so nothing of them shows. Only the build draws have that state inside the
+// HUD's brackets (seven F10 captures of the HUD, 300+ draws: none).
+// R2_HUD_GLOW_BUILD_AS_HUD=1: the old placement (A/B).
+#if defined(R2_GAME_GLRE64)
+bool hudGlowBuildDraw() {
+    static const bool off = envFlag("R2_HUD_GLOW_BUILD_AS_HUD");
+    if (off || (!s_hudPanelsWindow && !s_hudPieceWindow)) return false;
+    const u32 cmode = s_bp[0x41];
+    if (((cmode >> 3) & 1) || !((cmode >> 4) & 1)) return false;  // colour off, alpha on
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        logf("wide", "HUD halo build: pieces drawn where their alpha copy is read (not moved with the HUD)");
+    }
+    return true;
+}
 #endif
 
 void screenSpace2D() {
@@ -2459,6 +2649,7 @@ void screenSpace2D() {
     static const bool noSs2d = envFlag("R2_NO_SS2D");
     bool want = !noSs2d && ortho && ((s_screenSpaceWindow && asFloat(s_xfProj[0]) != 1.f) || s_screenSpaceAllWindow);
 #if defined(R2_GAME_GLRE64)
+    if (!want && ortho && !noSs2d) want = hudGlowBuildDraw();
     static const bool noOverlayFix = envFlag("R2_NO_PALETTE_OVERLAY_SS");  // A/B: the old 4:3 layout
     const bool tint = ortho && paletteFrameCopyDraw();
     if (tint) {  // (tcTagsBegin)
@@ -2466,6 +2657,19 @@ void screenSpace2D() {
         s_tcTintOriginY = asFloat(s_xfVp[4]);
     }
     if (!want && !noOverlayFix && !noSs2d) want = tint;
+    static const bool noWidePicture = envFlag("R2_NO_WIDE_PICTURE_SS");  // A/B: the old 4:3 layout
+    if (!ortho && !noWidePicture) noteWidePass();
+    s_widePictureNow = false;
+    if (!want && ortho && !noWidePicture && !noSs2d) want = s_widePictureNow = widePictureDraw();
+    if (s_widePictureAwait && s_projKnown && !ortho) {  // (widePictureDepthBegin)
+        s_widePictureAwait = false;
+        const u32 m = (s_cpMtxA & 0x3F) * 4;
+        if (m + 12 <= 256) {
+            // (the view depth of the model's point (0, 0, kWideScreenModelZ): -(m10 z + m11))
+            s_wideFrameDist = -(s_xfMtx[m + 10] * kWideScreenModelZ + s_xfMtx[m + 11]);
+            s_wideFrameDistFrame = s_frames;
+        }
+    }
 #endif
     if (want == s_screenSpaceSent) return;
     s_screenSpaceSent = want;
@@ -2491,6 +2695,74 @@ void widenedAspectsInOrder() {
     aur(GX_AURORA_SET_WIDENED_ASPECTS);
     fifo::write_u8(u8(count));
     for (u32 i = 0; i < count; i++) fifo::write_f32(list[i]);
+}
+
+// The lines of the picture being drawn, for Aurora's letterbox factor (patch 0112): the ones the
+// game's camera was built for (hle_game_glre64.cpp: the VI's, or while the VI is off for a mode
+// switch, those its camera's aspect tells), sent in order with the draws at the start of each
+// game frame and again when a camera says otherwise in the middle of one. Aurora took them from
+// the last display copy instead, a frame late at each cut to or from a 304-line cinematic: the
+// first frame at the new height was drawn for the old one (the top half of the first 450-line
+// frame after a cinematic squeezed to 63%). The XFB's own height still decides the presentation;
+// a frame whose copies come out at another height than it was drawn for is not presented (the
+// guards at the display copies). R2_LB_FROM_COPY=1: from the copies, as before.
+#if defined(R2_GAME_GLRE64)
+constexpr bool kPictureLines = true;
+#else
+constexpr bool kPictureLines = false;  // (Rebel Strike's camera hooks give them)
+#endif
+std::atomic<u32> s_cameraLines{0};      // notePictureLines: the lines the last camera was built for
+std::atomic<u32> s_cameraLinesGen{0};   // bumped by each note
+u32 s_cameraLinesSeen = 0;              // the generation the draws have followed
+u32 s_sentPictureLines = ~0u;           // the last value sent to Aurora
+bool s_pictureFrameStart = true;        // the next draw starts a game frame
+// what this game frame's draws were drawn for, in the letterbox factor's terms (pictureClass)
+u32 s_frameClass = ~0u;
+bool s_frameMixed = false;
+const bool& lbFromCopy() {
+    static const bool off = !kPictureLines || envFlag("R2_LB_FROM_COPY");
+    return off;
+}
+// Lines as the letterbox factor sees them: 0 for a full picture (no factor; Aurora: 85% of 480 or
+// more), the lines of a letterboxed one, ~0 when not known (Aurora used the copy's).
+u32 pictureClass(u32 lines) { return lines == 0 ? ~0u : lines >= 408 ? 0 : lines; }
+
+void sendPictureLines(u32 lines, bool frameStart) {
+    if (lines != s_sentPictureLines) {
+        if (s_copyLog) logf("gfx", "picture lines for the draws: %u%s (was %d)", lines, frameStart ? "" : " (a camera in the frame)", int(s_sentPictureLines));
+        s_sentPictureLines = lines;
+        aur(GX_AURORA_SET_PICTURE_LINES);
+        fifo::write_u32(lines);
+    }
+    if (frameStart) {
+        s_frameClass = pictureClass(lines);
+        s_frameMixed = false;
+    } else if (pictureClass(lines) != s_frameClass) {
+        s_frameMixed = true;
+    }
+}
+
+void pictureLinesInOrder() {
+    if (lbFromCopy()) return;
+    const u32 gen = s_cameraLinesGen.load(std::memory_order_acquire);
+    if (s_pictureFrameStart) {
+        s_pictureFrameStart = false;
+        // a camera built since the last frame started is this frame's (it read the VI then);
+        // otherwise the VI's lines now. With the VI off and no camera yet (a menu or a loading
+        // screen during a mode switch), not known: Aurora takes the copy's, as before, rather
+        // than a cinematic camera's from frames ago.
+        const bool camera = gen != s_cameraLinesSeen;
+        s_cameraLinesSeen = gen;
+        sendPictureLines(camera ? s_cameraLines.load(std::memory_order_relaxed) : viXfbLines(), true);
+    } else if (gen != s_cameraLinesSeen) {
+        s_cameraLinesSeen = gen;
+        sendPictureLines(s_cameraLines.load(std::memory_order_relaxed), false);
+    }
+}
+
+// The frame that a display copy of `lines` completes was drawn for that height throughout
+bool frameDrawnFor(u32 lines) {
+    return !lbFromCopy() && !s_frameMixed && s_frameClass != ~0u && s_frameClass == pictureClass(lines);
 }
 
 // Rebel Strike's HUD glows (item 41): the on-foot damage-direction arc (white, then red, at
@@ -2588,26 +2860,63 @@ constexpr u32 kFillMagic = 0x5C5210;
 bool s_fillWindow = false, s_fillSent = false;
 float s_fillShiftX = 0.f, s_fillShiftY = 0.f;
 
+// Rebel Strike has no such bracket yet: its Death Star explosion at the end of the Yavin mission is
+// the same kind of quad (512x336 in the scene, 452 units in front of the camera, textured with a
+// 576x400 I8 Y plane and two 288x200 I8 planes), drawn into the cinematic's 512x264 picture. With
+// the game's own 2.105:1 camera it covers x -0.99..0.98 and y -1.00..1.72 (the margins hidden by
+// a TV's overscan); letterbox fill opens that camera up and down by k / v (0.90 at 4096x2160), so
+// its bottom edge came up to -0.90 and the scene's star field showed past it: a strip at the
+// bottom (about 100 pixels at 4K) and thinner ones at the sides (frame 23550). Draws
+// of that shape - a quad whose three maps are an I8 picture and two I8 planes of half its size,
+// which nothing else in the game draws (none of 175 frame dumps) - fill the screen as
+// hle_CutsceneVideoDraw's do. R2_MOVIE_FILL=0: off (as before).
+bool moviePlanesDraw(u8 op, u16 count) {
+#if defined(R2_GAME_GLRE64)
+    static const bool off = [] {
+        const char* e = getenv("R2_MOVIE_FILL");
+        return e && *e == '0';
+    }();
+    if (off || (op & 0xF8) != 0x80 || count != 4 || (s_bp[0x00] & 0xF) < 3) return false;
+    struct Img { u32 w, h, fmt; };
+    const auto img = [](u32 r) { return Img{(r & 0x3FF) + 1, ((r >> 10) & 0x3FF) + 1, (r >> 20) & 0xF}; };
+    const Img y = img(s_bp[0x88]), u = img(s_bp[0x89]), v = img(s_bp[0x8A]);
+    const bool planes = y.fmt == 1 && u.fmt == 1 && v.fmt == 1 && u.w == v.w && u.h == v.h && y.w >= 64 && y.h >= 64 &&
+                        (u.w * 2 == y.w || u.w * 2 == y.w + 1) && (u.h * 2 == y.h || u.h * 2 == y.h + 1);
+    if (planes) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            logf("wide", "movie quad (%ux%u I8 planes): filling the screen", y.w, y.h);
+        }
+    }
+    return planes;
+#else
+    (void)op, (void)count;
+    return false;
+#endif
+}
+bool s_fillMovie = false;  // this draw is moviePlanesDraw's
+
 void fillScreen() {
     // RL-NX: R2_NO_FILL=1 never asks the renderer to stretch a draw out to the screen's edges. If a screen
     // that should not be in this mode is, its geometry is pinned to the screen's bounds - band-shaped
     // output is exactly what that looks like.
     static const bool disabled = envFlag("R2_NO_FILL");
+    const bool fill = (s_fillWindow || s_fillMovie) && !disabled;
     float dx = 0.f, dy = 0.f;
-    if (s_fillWindow && (s_boxOffX || s_boxOffY)) {
+    if (fill && (s_boxOffX || s_boxOffY)) {
         // (none where the offset went into the viewport instead: axisMap)
         const float sx = asFloat(s_xfVp[0]), sy = asFloat(s_xfVp[1]);
         const AxisMap mx = axisMap(0), my = axisMap(1);
         dx = mx.a == 1.f ? mx.b : sx != 0.f ? -float(s_boxOffX) / sx : 0.f;
         dy = my.a == 1.f ? my.b : sy != 0.f ? -float(s_boxOffY) / sy : 0.f;
     }
-    const bool on = s_fillWindow && !disabled;
-    if (on == s_fillSent && dx == s_fillShiftX && dy == s_fillShiftY) return;
-    s_fillSent = on;
+    if (fill == s_fillSent && dx == s_fillShiftX && dy == s_fillShiftY) return;
+    s_fillSent = fill;
     s_fillShiftX = dx;
     s_fillShiftY = dy;
     aur(GX_AURORA_SET_FILL_SCREEN);
-    fifo::write_u8(on ? 1 : 0);
+    fifo::write_u8(fill ? 1 : 0);
     fifo::write_f32(dx);
     fifo::write_f32(dy);
 }
@@ -3903,11 +4212,39 @@ void setMenuTiling(bool on) {
 // (the same glows are tested in the same order each frame). The peeks of one burst (no GX
 // command between them: the EFB is the same) go in one capture, sent before the next command.
 // R2_NO_EFB_PEEKS=1: EFB depth reads give 0 again (A/B).
+//
+// In the 16-bit depth format (PE control's pixel format 2, RGB565_Z16: the anti-aliased format
+// the letterboxed in-engine cinematics render in) the console's EFB holds each depth compressed
+// to 16 bits, and that is what a peek returns: the game passes it through GXDecompressZ16 with
+// the frame's Z format (0x8000AF14) before it compares. Given the 24-bit depth there, the
+// decompression took four of its middle bits for the exponent and came out at about 0xFFF800
+// whatever was in front, further away than any glow: every glow of a cinematic passed its test
+// (the Yavin intro, frame 24893: an engine's star over the TIE fighter in front of it).
+// Such a peek is now compressed as GXCompressZ16 does. R2_PEEK_Z16=0: 24 bits as before.
 namespace {
+// GXCompressZ16: linear (0), or 14 / 13 / 12 bits after a count of the leading ones (near, mid,
+// far), which keeps the precision toward the far plane where a perspective depth crowds.
+u32 compressZ16(u32 z24, u32 zfmt) {
+    z24 &= 0xFFFFFF;
+    u32 ones = 0;
+    while (ones < 24 && (z24 & (0x800000u >> ones))) ones++;
+    switch (zfmt & 7) {
+    case 1: { const u32 e = std::min(ones, 3u); return ((z24 >> (e == 3 ? 7 : 9 - e)) & 0x3FFF) | (e << 14); }
+    case 2: { const u32 e = std::min(ones, 7u); return ((z24 >> (e == 7 ? 4 : 10 - e)) & 0x1FFF) | (e << 13); }
+    case 3: { const u32 e = std::min(ones, 12u); return ((z24 >> (e == 12 ? 0 : 11 - e)) & 0xFFF) | (e << 12); }
+    default: return (z24 >> 8) & 0xFFFF;
+    }
+}
 constexpr u32 kPeekBursts = 8;
 std::vector<AuroraReadbackPeekRequest> s_peekPending;
 AuroraReadbackStream s_peekStreams[kPeekBursts] = {};
-std::unordered_map<u64, u32> s_peekLast;  // key (burst << 16 | index in the frame) -> depth
+// Answers arrive a frame or more late and are keyed by the peek's place in the frame (burst << 16 |
+// index), so an answer is only used for a peek at about the same spot: when glows come and go (split
+// screen versus, where both players' glows are peeked in one frame) the Nth peek can be a different
+// glow, and taking its answer let a glow shine through what was in front of it for a moment.
+struct PeekAnswer { u32 z; u16 x, y; u64 frame; };
+std::unordered_map<u64, PeekAnswer> s_peekLast;
+std::unordered_map<u64, std::pair<u16, u16>> s_peekAt;  // key -> where the pending peek was taken
 u64 s_peekFrame = ~0ull;
 u32 s_peekBurst = 0, s_peekIndex = 0;
 bool s_peekFailed = false;
@@ -3948,15 +4285,49 @@ u32 efbPeekZ(u32 x, u32 y) {
     u32 z = 0;
     if (s_peekStreams[b]) {
         AuroraReadbackDest d{key, &z, sizeof z, GX_FALSE};
-        if (AuroraReadbackGet(s_peekStreams[b], &d, 1) && d.found) s_peekLast[key] = z;
+        const auto at = s_peekAt.find(key);
+        if (at != s_peekAt.end() && AuroraReadbackGet(s_peekStreams[b], &d, 1) && d.found)
+            s_peekLast[key] = {z, at->second.first, at->second.second, s_frames};
     }
-    const auto it = s_peekLast.find(key);
-    z = it != s_peekLast.end() ? it->second : 0;
+    // The answer for this peek's place if it was taken near here; otherwise the nearest recent answer
+    // near here; otherwise 0 (in front of everything: the glow stays hidden for that frame).
+    constexpr int kNear = 12;     // EFB pixels
+    constexpr u64 kRecent = 4;    // frames
+    const auto near = [&](const PeekAnswer& a) {
+        return s_frames - a.frame <= kRecent && std::abs(int(a.x) - int(x)) <= kNear &&
+               std::abs(int(a.y) - int(y)) <= kNear;
+    };
+    z = 0;
+    if (const auto it = s_peekLast.find(key); it != s_peekLast.end() && near(it->second)) {
+        z = it->second.z;
+    } else {
+        int best = INT32_MAX;
+        for (const auto& [k, a] : s_peekLast) {
+            if (!near(a)) continue;
+            const int d = std::abs(int(a.x) - int(x)) + std::abs(int(a.y) - int(y));
+            if (d < best) best = d, z = a.z;
+        }
+    }
+    s_peekAt[key] = {u16(x), u16(y)};
     s_peekPending.push_back({key, AURORA_READBACK_PEEK_Z, u16(x), u16(y)});
     static int logged = 0;
     if (logged < 4 && z) {
         logged++;
         logf("gfx", "EFB peek Z at (%u, %u): %06X (read back)", x, y, z);
+    }
+    // (an unanswered peek stays 0: nearest in either form)
+    static const bool z16 = [] {
+        const char* e = getenv("R2_PEEK_Z16");
+        return !(e && *e == '0');
+    }();
+    if (z16 && z && (s_bp[0x43] & 7) == 2) {
+        const u32 c = compressZ16(z, (s_bp[0x43] >> 3) & 7);
+        static bool said = false;
+        if (!said) {
+            said = true;
+            logf("gfx", "EFB peek Z in the 16-bit depth format (Z format %u): %06X returned as %04X", (s_bp[0x43] >> 3) & 7, z, c);
+        }
+        return c;
     }
     return z;
 }
@@ -4080,6 +4451,8 @@ void onCommand(const u8* p, u32 len) {
         projected2D();
         hud2D(op, be16(p + 1));
         widenedAspectsInOrder();
+        pictureLinesInOrder();
+        s_fillMovie = moviePlanesDraw(op, be16(p + 1));
         fillScreen();
         prepareArrays(p);
         // RL-NX: R2_NO_GATES - the bisect that asks the renderer instead of the measurer: every draw goes out
@@ -4111,6 +4484,7 @@ void onCommand(const u8* p, u32 len) {
         const bool water = waterExperimentBegin();
 #if defined(R2_GAME_GLRE64)
         const bool tcOutline = targetingOutlineBegin();
+        const bool wideDepth = widePictureDepthBegin();  // (after screenSpace2D, which marks the draw)
 #endif
         const bool tcTags = tcTagsBegin();
         fifo::write_data(p, len);
@@ -4118,6 +4492,7 @@ void onCommand(const u8* p, u32 len) {
         if (tcTags) tcTagsEnd();
         if (water) waterExperimentEnd();
 #if defined(R2_GAME_GLRE64)
+        if (wideDepth) widePictureDepthEnd();
         if (tcOutline) targetingOutlineEnd();
 #endif
         tileDraw(p, len);
@@ -4339,18 +4714,48 @@ void onCommand(const u8* p, u32 len) {
             // lands at the next retrace), the second into an XFB the VI does not show yet, and
             // only the third completes: ~54,000 draws in one frame (Aurora patch 0018).
             bool completes = shown && (line + h >= lines || (line == 0 && s_topCopied));
+            if (completes) s_pictureFrameStart = true;  // (the game's next frame starts: pictureLinesInOrder)
             // Widescreen fills a letterboxed frame and draws it compensated for the XFB's height,
             // which Aurora learns from the copies: the first frame at a new height (450 -> 304
             // lines at a cut to a cutscene, and back) was drawn for the old one and showed the
             // wrong shape for a frame. That frame is not presented: the next one, drawn for the new
             // height, completes the picture (the previous stays on screen 16 ms longer).
             static u32 s_shownLines = 0;
+            // The same for a picture of two copies (Rebel Strike's 450-line frames: halves of 226
+            // and 224 lines): the height changes at the top copy, which does not complete, so the
+            // check above never saw `changed` and `completes` together and the first full frame
+            // after a cinematic was presented with its top half drawn for 304 lines (squeezed to
+            // 63% of its height: the picture jumped) and its bottom half for 450. Such a frame is
+            // marked at its top copy and not presented at its bottom one: the next frame, both
+            // halves drawn for the new height, is the first shown. (One frame; its copies are made
+            // as usual.) R2_NO_LB_GUARD2=1: as before.
+            // With the picture's lines sent with the draws (pictureLinesInOrder), a frame drawn
+            // for the height its copies have throughout is right as it is and shown; these guards
+            // drop only frames whose copies and VI (camera) disagree.
+            static const bool noGuard2 = envFlag("R2_NO_LB_GUARD2");
+            static bool s_changedAtTop = false;
             if (shown) {
                 const bool changed = s_shownLines && lines != s_shownLines;
                 s_shownLines = lines;
-                if (changed && completes && settings::get().aspect != settings::Aspect::R4_3) {
+                const bool guard = settings::get().aspect != settings::Aspect::R4_3;
+                if (changed && completes && guard && frameDrawnFor(lines)) {
+                    s_changedAtTop = false;
+                    if (s_copyLog) logf("gfx", "picture height %u: drawn for it, presented", lines);
+                } else if (changed && completes && guard) {
                     completes = false;
                     s_topCopied = true;  // (the next copy to the top completes)
+                    s_changedAtTop = false;
+                } else if (changed && line == 0 && guard && !noGuard2) {
+                    s_changedAtTop = true;  // (a picture of several copies: dropped when it completes)
+                    if (s_copyLog) logf("gfx", "picture height %u at its top copy: the frame is not presented", lines);
+                } else if (s_changedAtTop && completes && frameDrawnFor(lines)) {
+                    s_changedAtTop = false;
+                    if (s_copyLog) logf("gfx", "first %u-line picture of two copies: drawn for it, presented", lines);
+                } else if (s_changedAtTop && completes) {
+                    s_changedAtTop = false;
+                    completes = false;
+                    s_topCopied = false;  // (the next frame's top copy starts it; its bottom completes it)
+                    if (s_copyLog) logf("gfx", "first %u-line picture of two copies not presented (drawn partly for the old height)", lines);
                 }
             }
             if (shown && line == 0) s_topCopied = true;
@@ -4516,7 +4921,7 @@ void onCommand(const u8* p, u32 len) {
     case 0x10: {  // XF register load: shadow the viewport and projection (scissor box offset)
         const u32 hdr = be32(p + 1);
         const u32 addr = hdr & 0xFFFF, cnt = (len - 5) / 4;
-        bool touched = false, vpTouched = false;
+        bool touched = false, vpTouched = false, projTouched = false;
         if (addr < kXfShadow) s_xfBlock[addr] = std::max(s_xfBlock[addr], u16(cnt));  // (the longest: it covers most)
         for (u32 i = 0; i < cnt; i++) {
             const u32 a = addr + i, w = be32(p + 5 + 4 * i);
@@ -4531,6 +4936,7 @@ void onCommand(const u8* p, u32 len) {
             } else if (a >= 0x1020 && a <= 0x1026) {
                 s_xfProj[a - 0x1020] = w;
                 s_projKnown = true;
+                projTouched = true;
                 touched = true;
                 if (a == 0x1026) s_projTypeWrites++;  // RL-NX: is the projection type ever written directly?
             }
@@ -4558,6 +4964,19 @@ void onCommand(const u8* p, u32 len) {
         }
         if (vpTouched) sendViewport();  // (always: Aurora's origin bias differs from the game's)
         if (touched && (s_boxOffX || s_boxOffY)) sendProjection();
+#if defined(R2_GAME_GLRE64)
+        // The bomb sight's pass loads its widened camera even when that camera sees nothing to
+        // draw (banked hard, it looks off to the side): noted at the load, not only at a draw, or
+        // its copy was not marked and the picture went back to its 4:3 width (gx_frame_7717, 8987).
+        // Only at a projection load: a viewport set under a scene camera left loaded is not a pass.
+        static const bool noWidePicture = envFlag("R2_NO_WIDE_PICTURE_SS");
+        if (projTouched && !noWidePicture) noteWidePass();
+        if (projTouched && s_xfProj[6] == 0) {  // (widePictureDepthBegin)
+            s_perspP4 = asFloat(s_xfProj[4]);
+            s_perspP5 = asFloat(s_xfProj[5]);
+            s_perspKnown = true;
+        }
+#endif
         return;
     }
     case 0x40:  // CALL_DL: inlined by the CP model
@@ -5015,6 +5434,10 @@ bool replayedBp(u32 reg) {
 }  // namespace
 
 void gpuDrain() { gpSync(); }
+void notePictureLines(u32 lines) {
+    s_cameraLines.store(lines, std::memory_order_relaxed);
+    s_cameraLinesGen.fetch_add(1, std::memory_order_release);
+}
 u32 lastFrameDraws() { return s_lastFrameDraws.load(std::memory_order_relaxed); }
 
 // Before a save state: what the game's texture copies hold, read back into guest memory. They
