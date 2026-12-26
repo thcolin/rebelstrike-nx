@@ -175,7 +175,7 @@ bool readAny(u64 off, u8* dst, u32 len);
 
 void workerMain(void*) {
     melee_nx_perf_background_thread("disc read-ahead");  // perf_switch.cpp: the lowest core, never the game thread's
-    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B);        // it mostly waits on the SD card, and the game may be waiting on it
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2A);        // it mostly waits on the SD card, and the game may be waiting on it
     for (;;) {
         u64 block = 0, off = 0;
         u32 len = 0, seq = 0;

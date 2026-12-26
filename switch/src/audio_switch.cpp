@@ -142,7 +142,7 @@ void drainQueue() {
 
 void threadMain(void*) {
     melee_nx_perf_background_thread("audio out");  // perf_switch.cpp: lowest core, listed in [pm-thr]
-    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B);  // short work that must be on time (as the DSP thread)
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2A);  // short work that must be on time (as the DSP thread)
     while (!s_stop.load(std::memory_order_relaxed)) {
         drainQueue();
         svcSleepThread(2000000);  // 2 ms: blocks arrive every ~5 ms, the device holds ~128 ms

@@ -361,12 +361,13 @@ extern "C" void rlnxBridgeThreadStarted(void) {
 }
 
 // RL-NX: the MusyX DSP thread (hw/musyx_dsp.cpp), from the thread itself: the lowest core like the other background
-// threads, never the game thread's, but above the FIFO processor there (0x2B, as the audio role): a list is ~0.25 ms
+// threads, never the game thread's (the highest when four are allowed), but above every other thread there, the bridge
+// worker's 0x2B included: at equal priority a list waited until the bridge had nothing left to decode. A list is ~0.25 ms
 // every 5 ms (prof3: dsp=2.02 ms over ~8 lists a frame) and its reply must come before the next AI block, else MusyX skips a frame's mix.
 extern "C" void rlnxDspThreadStarted(void) {
     melee_nx_perf_background_thread("musyx dsp");
-    const Result rc = svcSetThreadPriority(threadGetCurHandle(), 0x2B);
-    pc_log_line("THREAD musyx dsp: priority 0x2B rc %x", rc);
+    const Result rc = svcSetThreadPriority(threadGetCurHandle(), 0x2A);
+    pc_log_line("THREAD musyx dsp: priority 0x2A rc %x", rc);
 }
 
 // Current policy as a number (the order of the Affinity enum) and its name, for the menu.
