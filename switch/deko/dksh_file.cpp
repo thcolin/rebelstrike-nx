@@ -219,4 +219,9 @@ std::string dksh_file_summary(const DkshFileStats& s) {
 // Key of a shader in the registry: a hash of its GLSL text.
 uint64_t glsl_hash(const std::string& glsl) { return XXH3_64bits(glsl.data(), glsl.size()); }
 
+std::string stage_key(const std::string& wgsl, ShaderStage stage, const std::string& entryPoint) {
+    return std::to_string(XXH3_64bits(wgsl.data(), wgsl.size())) + ":" + std::to_string(unsigned(stage)) + ":" +
+           entryPoint;
+}
+
 }  // namespace swdk

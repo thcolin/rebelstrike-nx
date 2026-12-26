@@ -1,8 +1,6 @@
-// The DKSH cache at start (dk.h): initial_dksh_cache.bin (the shader seed in switch/seed/, merged from
-// play sessions and shader tours by switch/builder/seed-caches.py) ships inside the shader database
-// sfa-shaderdb.bin (switch/builder/make-shaderdb.py), which switch/src/shaderdb_switch.cpp unpacks to
-// cache/shaderdb/ and names in SFA_SHADER_SEED (unset: no database, or the - menu's Shader Pack is off;
-// then only the player's own cache/deko/dksh_local.bin is used, shaders.cpp). It is read
+// The DKSH cache at start (dk.h): the shader pack, cache/deko/initial_dksh_cache.bin on the card, compiled on a
+// desktop from Aurora's pipeline rows by switch/builder/make-shaderpack.py. SFA_SHADER_SEED names another file.
+// Without one only the player's own cache/deko/dksh_local.bin is used (shaders.cpp). It is read
 // whole, its compiler id checked against this build's (a stale file is ignored as a whole), and
 // every compiled shader is copied into the code block and initialized. One "[dk] shader cache:" line
 // says what came in and how long it took. The shaders go into the registry of shaders.cpp (by stage
@@ -54,10 +52,10 @@ void shader_cache_init(uint32_t gxConfigVersion) {
     const uint64_t t0 = now_ns();
     std::vector<uint8_t> data;
     const char* seed = getenv("SFA_SHADER_SEED");
-    const char* kCachePath = seed != nullptr && seed[0] != '\0' ? seed : "(no shader database)";
-    if (seed == nullptr || seed[0] == '\0' || !read_whole(kCachePath, &data)) {
-        dklog("shader cache: no %s: no precompiled shaders (no shader database installed, or Shader Pack off)",
-              kCachePath);
+    const char* kCachePath =
+        seed != nullptr && seed[0] != '\0' ? seed : COS_SWITCH_DATA_DIR "/cache/deko/initial_dksh_cache.bin";
+    if (!read_whole(kCachePath, &data)) {
+        dklog("shader cache: no %s: no precompiled shaders (no shader pack installed)", kCachePath);
         snprintf(g_status, sizeof g_status, "no initial_dksh_cache.bin");
         return;
     }

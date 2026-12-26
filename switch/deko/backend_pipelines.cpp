@@ -2,6 +2,7 @@
 // are translated (Tint) and compiled (uam) to native shaders, or found in the shader cache, and
 // its WebGPU state is converted to deko3d state. See backend_internal.h for the whole adapter.
 #include "backend_internal.h"
+#include "dksh_file.h"
 #include <sys/stat.h>
 
 namespace kd {
@@ -49,8 +50,7 @@ Stage compile(WGPUShaderModule module, WGPUStringView entry, ShaderStage stage) 
   // compilerMutex guards the stage memo only. Tint and the wait for uam run outside it, so several
   // pipeline workers translate at once while uam's one worker compiles (the boot preload builds on
   // every core). Two workers may translate the same stage; the first to finish fills the memo.
-  const auto key = std::to_string(XXH3_64bits(source.data(), source.size())) + ":" +
-                   std::to_string(static_cast<unsigned>(stage)) + ":" + str(entry);
+  const auto key = stage_key(source, stage, str(entry));
   const NamedShader* cached = nullptr;
   {
     std::lock_guard compilerLock(compilerMutex);
@@ -108,10 +108,8 @@ Stage compile(WGPUShaderModule module, WGPUStringView entry, ShaderStage stage) 
 // True when both stages of a GX shader are already available without compiling (used by Aurora to
 // order its pipeline queue: pipelines that can be built at once go first).
 bool kartpad_deko_wgsl_cached(const std::string &wgsl) {
-  const std::string hash = std::to_string(XXH3_64bits(wgsl.data(), wgsl.size())) + ":";
-  const std::string keys[] = {
-      hash + std::to_string(static_cast<unsigned>(swdk::ShaderStage::Vertex)) + ":vs_main",
-      hash + std::to_string(static_cast<unsigned>(swdk::ShaderStage::Fragment)) + ":fs_main"};
+  const std::string keys[] = {swdk::stage_key(wgsl, swdk::ShaderStage::Vertex, "vs_main"),
+                              swdk::stage_key(wgsl, swdk::ShaderStage::Fragment, "fs_main")};
   std::lock_guard compilerLock(kd::compilerMutex);
   for (const std::string &key : keys)
     if (!kd::stageCache.count(key) && !swdk::shader_cache_named(key.c_str()))

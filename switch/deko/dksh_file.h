@@ -99,4 +99,8 @@ std::string dksh_file_summary(const DkshFileStats& s);
 // XXH3-64 of a GLSL text (the shader records' key)
 uint64_t glsl_hash(const std::string& glsl);
 
+// A stage record's name, "<XXH3-64 of the WGSL>:<stage>:<entry point>": what a pipeline build looks up
+// (backend_pipelines.cpp) and what the shader pack is written with (switch/tools/shaderpack).
+std::string stage_key(const std::string& wgsl, ShaderStage stage, const std::string& entryPoint);
+
 }  // namespace swdk
