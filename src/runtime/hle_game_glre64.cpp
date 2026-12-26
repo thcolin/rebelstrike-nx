@@ -209,6 +209,26 @@ void hle_TileCellNext(Ctx& c) {
     }
 }
 
+// At level load 0x7F35CCE4 asks ViewMapRows (0x7F20C4CC) how many map rows a view's outline can cross with the game's own
+// field of view, and sizes each view's span table by it (+0xD0, its rows at +0xCC, one heap block for all the views). The
+// rasteriser 0x7F35D950 writes a row for each the outline crosses and never reads +0xCC: a wider view wrote over the data
+// after its table. That one caller gets R2_SPAN_SCALE times the rows (8; 1: as the game); the others the game's answer.
+// "abi" in hooks.txt: reads and writes no more than the translated body.
+void hle_ViewMapRows(Ctx& c) {
+    static const u32 scale = [] {
+        const char* e = getenv("R2_SPAN_SCALE");
+        const int v = e ? atoi(e) : 8;
+        return u32(v >= 1 && v <= 32 ? v : 8);
+    }();
+    const bool sizing = c.lr == 0x7F35CD9Cu;
+    orig_ViewMapRows(c);
+    const u32 rows = c.r[3];
+    if (!sizing || rows - 1 >= 0x4000) return;
+    c.r[3] = rows * scale;
+    static int logged = 0;
+    if (logged++ < 64) logf("wide", "map span tables: %u rows a view (the game's %u x %u)", rows * scale, rows, scale);
+}
+
 void hleFrame() {
     unlocksFrame();
     hangarFrame();
