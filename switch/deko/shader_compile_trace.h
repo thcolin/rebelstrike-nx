@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #ifndef COS_SWITCH_DATA_DIR
@@ -14,11 +15,14 @@ namespace swdk {
 // publish metadata for an input whose write/rename failed.
 // Writes cache/deko/tint-request-<thread>.wgsl and a small JSON file with the current phase before and
 // during a translation, so a crash inside Tint leaves the exact input behind for an offline repro.
+// Only with R2_SHADER_TRACE=1 (settings.cfg): several card operations per stage, 45 ms each in a mission.
 class ShaderCompileTrace {
 public:
     ShaderCompileTrace(const std::string& key, unsigned stage, const std::string& source,
                        std::string directory = COS_SWITCH_DATA_DIR "/cache/deko")
         : key_(key), directory_(std::move(directory)), stage_(stage), bytes_(source.size()) {
+        static const bool on = [] { const char* e = std::getenv("R2_SHADER_TRACE"); return e && *e == '1'; }();
+        if (!on) return;
         static std::atomic<int> threads{0};
         thread_local const int thread = threads.fetch_add(1, std::memory_order_relaxed);
         name_ = directory_ + "/tint-request-" + std::to_string(thread);

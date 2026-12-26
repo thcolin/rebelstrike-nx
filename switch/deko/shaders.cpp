@@ -17,8 +17,8 @@
 //     into code memory (default 64; 0 = no limit); a draw whose shader is not loaded yet is skipped
 //     (a brief pop-in) and counted per entry.
 // In SFA-NX the default budget is 0 (no limit, COS_DK_SHADER_BUDGET unset). Each session also writes a
-// journal under cache/deko/sessions/ (the stages it used and how often), for offline analysis; the shipped
-// seed is built from dksh_local.bin by switch/builder/seed-caches.py.
+// journal under cache/deko/sessions/ (the stages it used and how often), for offline analysis; the shader
+// pack is built from Aurora's pipeline rows and dksh_local.bin by switch/builder/make-shaderpack.py.
 #include "dk.h"
 
 #include <pthread.h>
@@ -87,12 +87,8 @@ std::string g_sessionPath;
 // The journals' SD-card writes. Callers only queue them (g_cacheMutex); the uam worker writes them
 // with no lock held, while no draw waits for a compile (flush_writes). A card write can stall for
 // hundreds of ms, and every pipeline build takes g_cacheMutex for a cache hit (shader_note_stage).
-struct PendingWrite {
-    enum Kind { Local, Session, Usage, Source } kind;
-    std::string path;
-    std::vector<uint8_t> bytes;
-};
-std::vector<PendingWrite> g_pendingWrites;
+using journal::PendingWrite;
+std::deque<PendingWrite> g_pendingWrites;
 // Stage records of cache hits, appended to the session journal by save_usage (g_cacheMutex). A
 // hit's record is already in a cache file, so it must not cost the pipeline build SD-card I/O:
 // three opens per stage serialized the warm boot preload on the card (108 s for 3550 pipelines).
@@ -103,22 +99,29 @@ uint64_t g_lastUsageNs = 0;
 // Queues a record for dksh_local.bin and for this session's stages.bin.
 void append_cache(const std::vector<uint8_t>& bytes) {
     std::lock_guard lock(g_cacheMutex);
-    g_pendingWrites.push_back({PendingWrite::Local, kLocalPath, bytes});
-    if (!g_sessionPath.empty()) g_pendingWrites.push_back({PendingWrite::Session, g_sessionPath+"/stages.bin", bytes});
+    journal::queue(g_pendingWrites, {PendingWrite::Local, kLocalPath, bytes});
+    if (!g_sessionPath.empty()) journal::queue(g_pendingWrites, {PendingWrite::Session, g_sessionPath+"/stages.bin", bytes});
 }
 
-// The uam worker only. Records keep their order within each file.
-void flush_writes() {
-    std::vector<PendingWrite> writes;
-    {
-        std::lock_guard lock(g_cacheMutex);
-        writes.swap(g_pendingWrites);
-    }
-    bool sessionFailed = false;
-    for (const PendingWrite& w : writes) {
-        if ((w.kind == PendingWrite::Local && !g_cacheWritable) ||
-            ((w.kind == PendingWrite::Session || w.kind == PendingWrite::Usage) && sessionFailed))
-            continue;
+// The uam worker only: writes what waits, one file at a time, and leaves the rest for later as soon as a draw
+// waits for a compile (`all`: at exit, everything). Written in one go, the queue of a mission's first visit
+// held up its compiles for 50 s (2026-12-26, Ralltiir). Records keep their order within each file.
+void flush_writes(bool all) {
+    while (true) {
+        if (!all) {
+            std::lock_guard<std::mutex> lock(g_jobMutex);
+            if (!g_foreground.empty()) return;
+        }
+        PendingWrite w;
+        {
+            std::lock_guard lock(g_cacheMutex);
+            if (g_pendingWrites.empty()) return;
+            w = std::move(g_pendingWrites.front());
+            g_pendingWrites.pop_front();
+            if ((w.kind == PendingWrite::Local && !g_cacheWritable) ||
+                ((w.kind == PendingWrite::Session || w.kind == PendingWrite::Usage) && g_sessionPath.empty()))
+                continue;
+        }
         if (w.kind == PendingWrite::Source) {  // one file per generated module, kept across sessions
             if (FILE* existing = std::fopen(w.path.c_str(), "rb")) { std::fclose(existing); continue; }
         }
@@ -130,7 +133,6 @@ void flush_writes() {
             break;
         case PendingWrite::Session: {
             dklog("shaders: session journal write failed: %s", w.path.c_str());
-            sessionFailed = true;
             std::lock_guard lock(g_cacheMutex);
             g_sessionPath.clear();
             break;
@@ -163,9 +165,9 @@ void save_usage() {
     std::lock_guard lock(g_cacheMutex);
     if (!g_sessionPath.empty()) {
         if (!rows.empty())
-            g_pendingWrites.push_back({PendingWrite::Usage, g_sessionPath+"/usage.csv", {rows.begin(), rows.end()}});
+            journal::queue(g_pendingWrites, {PendingWrite::Usage, g_sessionPath+"/usage.csv", {rows.begin(), rows.end()}});
         if (!g_sessionStages.empty())
-            g_pendingWrites.push_back({PendingWrite::Session, g_sessionPath+"/stages.bin", std::move(g_sessionStages)});
+            journal::queue(g_pendingWrites, {PendingWrite::Session, g_sessionPath+"/stages.bin", std::move(g_sessionStages)});
     }
     g_sessionStages.clear();
 }
@@ -240,12 +242,7 @@ void* worker_main(void*) {
     // Runs until shaders_shutdown (the menu's Restart has to end every thread before returning to hbloader).
     while (!g_workerStop.load(std::memory_order_acquire)) {
         save_usage();
-        bool drawWaits;
-        {
-            std::lock_guard<std::mutex> lock(g_jobMutex);
-            drawWaits = !g_foreground.empty();
-        }
-        if (!drawWaits) flush_writes();
+        flush_writes(false);
         Job job;
         {
             std::unique_lock<std::mutex> lock(g_jobMutex);
@@ -307,8 +304,8 @@ void* worker_main(void*) {
         }
     }
     // Stopped: write what is still queued for the card, then report the exit to shaders_shutdown.
-    flush_writes();
     save_usage();
+    flush_writes(true);
     g_workerDone.store(true, std::memory_order_release);
     return nullptr;
 }
