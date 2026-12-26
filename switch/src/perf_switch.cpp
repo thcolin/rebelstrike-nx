@@ -240,7 +240,10 @@ void place_thread(int role, Handle handle, const char* name, bool live) {
                 // processor (role 1) and the render worker (role 2) could both land on either of the two other
                 // cores, and Horizon does not time-slice threads of equal priority: whichever got there first
                 // keeps the core and the other waits, for a whole frame at a time (both run at 0x2C).
-                target = role == 1 ? lo : hi;
+                // Four cores (a forwarder may allow the system's core 3, hbmenu gives three): the render worker takes
+                // the third, and the bridge worker and the background threads the fourth. With both on the highest,
+                // the third core stood empty.
+                target = role == 1 ? lo : role == 2 ? cores[2] : hi;
                 mask = 1ull << target;
             }
             break;
@@ -312,8 +315,11 @@ extern "C" void melee_nx_perf_background_thread(const char* name) {
             cores[count++] = i;
     // RL-NX (9.35): the lowest core, beside the GX FIFO processor, which is waiting for work ~85% of a frame.
     // The old mask allowed the highest core as well, which is now the render worker's alone.
-    if (R_SUCCEEDED(mask_rc) && count >= 3 && affinity != Affinity::Baseline)
-        mask_rc = svcSetThreadCoreMask(handle, cores[0], 1ull << cores[0]);
+    // With a fourth core they go there instead: the FIFO processor is half of the frame's longest chain.
+    if (R_SUCCEEDED(mask_rc) && count >= 3 && affinity != Affinity::Baseline) {
+        const int core = count >= 4 && affinity == Affinity::Tuned ? cores[count - 1] : cores[0];
+        mask_rc = svcSetThreadCoreMask(handle, core, 1ull << core);
+    }
     s32 preferred = -1, priority = 0;
     u64 actual = 0;
     svcGetThreadCoreMask(&preferred, &actual, handle);
@@ -323,8 +329,10 @@ extern "C" void melee_nx_perf_background_thread(const char* name) {
 }
 
 // RL-NX (PERF_HANDOFF 9.53): the GX bridge worker (gx_bridge.cpp), from the thread itself. It takes the highest
-// allowed core - never the game thread's in any policy - beside the render worker, one priority below it (0x2D)
-// so the present path still preempts it, and it is sampled by the profiler as role 5 and listed in [pm-thr].
+// allowed core - never the game thread's in any policy - which it shares with the render worker when there are three.
+// It runs above that one (0x2B): below it, it waited until the render worker had recorded the whole previous frame, the
+// FIFO processor had nothing to read for the first 12 to 14 ms of a frame, and the game waited 2 ms for its draw done.
+// It is sampled by the profiler as role 5 and listed in [pm-thr].
 extern "C" void rlnxBridgeThreadStarted(void) {
     const Handle handle = threadGetCurHandle();
     {
@@ -334,7 +342,7 @@ extern "C" void rlnxBridgeThreadStarted(void) {
             g_bgNames[i] = "gx bridge";
         }
     }
-    const Result priority_rc = svcSetThreadPriority(handle, 0x2D);
+    const Result priority_rc = svcSetThreadPriority(handle, 0x2B);
     u64 allowed = 0;
     Result mask_rc = svcGetInfo(&allowed, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
     int hi = -1;
