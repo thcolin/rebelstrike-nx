@@ -120,6 +120,8 @@ bool cinematicSkip() { return s_skip; }
 float cinematicHoldProgress() { return s_skip ? 0.f : s_holdProgress; }
 
 static void endSkippedMovie(u32 r13);  // (below)
+static void armNoFade(u32 scene);      // (below: no fade-out after a skipped cutscene)
+static void skipNoFade();
 
 static void unlocksFrame();  // (below)
 static void hangarFrame();
@@ -301,6 +303,7 @@ void hleFrame() {
     hudEdgesFrame();
     static const bool off = envFlag("R2_NO_HOLD_SKIP");
     if (off) return;
+    skipNoFade();  // (also once the skip itself has stopped: the transition can come later)
     static u64 lastTb = 0;
     const u64 tb = tbNow();
     const double real = lastTb ? std::min(std::max(double(tb - lastTb) / double(kTbClock), 0.0), 0.25) : 1.0 / 60.0;
@@ -497,6 +500,7 @@ void hle_ViewportAspect(Ctx& c) {
     // not moved to its end, no A taps, and every skip counts as stalled)
     static const bool stallTest = envFlag("R2_SKIP_STALL_TEST");
     if (s_skip && !s_skipMovie && !stallTest) [[unlikely]] endSkippedCutscene(c);  // (every frame a camera is updated)
+    skipNoFade();
     if (lr != kCameraUpdateRet && lr != kSceneCameraRet) return;
     // R2_WIDE_CULLING=1: the camera update only; 2: 0x7F5BC93C too (it builds small render-to-
     // texture views - the crash came right after a 96x96 one)
@@ -663,6 +667,68 @@ static void endSkippedCutscene(Ctx& c) {
     }
     logf("skip", "cutscene %s (id %u) moved from frame %.0f to its end, %.0f", name, rd32(scene + 0x1068), fn, fe);
     wr32(scene + 0x1040, end);
+    armNoFade(scene);
+}
+
+// No fade-out after a skipped cutscene. A cutscene that leads on to another part of the game (the intro, L_01_Yavin.02c02) ends with the
+// game's screen transition, a state at kFade: +0x2C a transition is pending (0x7F20FCDC asks for
+// one, the level +0x3C at 1), +0x30 a playing scene holds it back (0x7F20F9E4), +0x34 the scene
+// lets it go on anyway (0x7F20FA74: in its last 7.2 frames and at its end), +0x48 no fade. Each
+// frame 0x7F20F738 lowers the level by 1.5 a second while one is pending and not held back,
+// unless +0x48, and the picture's brightness is the lowest of +0x3C, +0x40 and +0x44 (to
+// 0x7F3B027C). The main loop (0x7F2004E8: 0x7F20FD3C) moves on once the level is under -0.1, or
+// at once with +0x48. The game's own skip (A / Start in a scene the save has seen, 0x7F37F2A0)
+// sets the game object's byte +0x12, and the scene's finish (its vtable's 0x24, 0x7F38094C,
+// called when its update returns 0) turns that into +0x48 (0x7F20FDF8): it cuts straight to
+// what comes next. This skip moves the scene's time to its end instead - a scene that played
+// out, whose update clears +0x12 (0x7F37F1C4) - so the fade-out played. So from the frame a skip
+// moves a scene to its end, while that scene is still the game's (it is until the transition
+// goes through: its finish runs each frame meanwhile), a pending transition gets +0x48, as the
+// game's own skip gives it. Nothing else changes: a scene that wasn't skipped never arms this,
+// and +0x48 lasts until the next request (0x7F20FCDC) or the reset (0x7F20F8F4) puts it back.
+// R2_SKIP_FADE=1: the fade-out as before (A/B).
+constexpr u32 kFade = 0x7F814EACu;
+static u32 s_noFadeScene = 0;  // the scene a skip moved to its end (0: none)
+static u64 s_noFadeSince = 0;  // when (guest time base)
+
+static float fadeLevel() {
+    float level;
+    const u32 bits = rd32(kFade + 0x3C);
+    memcpy(&level, &bits, 4);
+    return level;
+}
+
+static void armNoFade(u32 scene) {
+    static const bool keepFade = envFlag("R2_SKIP_FADE");
+    if (keepFade) {
+        logf("skip", "R2_SKIP_FADE: the game's fade-out is kept");
+        return;
+    }
+    s_noFadeScene = scene;
+    s_noFadeSince = tbNow();
+    if (vmMapped(kFade) && vmMapped(kFade + 0x4F))
+        logf("skip", "transition state at the skip: pending %u held %u scene-end %u level %.2f no-fade %u",
+             rd32(kFade + 0x2C), rd32(kFade + 0x30), rd32(kFade + 0x34), fadeLevel(), rd32(kFade + 0x48));
+    skipNoFade();
+}
+
+static void skipNoFade() {
+    if (!s_noFadeScene) [[likely]] return;
+    // still the scene the skip ended (the game object r13-0x7F98, its scene +4), still at its end
+    const u32 game = s_r13 ? rd32(s_r13 - 0x7F98) : 0;
+    const u32 scene = game >= 0x7E000000u && game < 0x81800000u ? rd32(game + 4) : 0;
+    const bool same = scene == s_noFadeScene && rd32(scene + 0x1014) == 0x7F756630u &&
+                      rd32(scene + 0x1040) == rd32(scene + 0x103C);
+    if (!same || tbNow() - s_noFadeSince > 10 * kTbClock) {
+        logf("skip", "skipped cutscene gone (%s): no-fade watch ended",
+             !same ? "another scene or none" : "10 s");
+        s_noFadeScene = 0;
+        return;
+    }
+    if (!vmMapped(kFade) || !vmMapped(kFade + 0x4F)) return;
+    if (!rd32(kFade + 0x2C) || rd32(kFade + 0x48)) return;  // (no transition yet, or already no fade)
+    wr32(kFade + 0x48, 1);
+    logf("skip", "transition after the skipped cutscene: no fade-out, as the game's own skip (level was %.2f)", fadeLevel());
 }
 
 void hle_GXSetTexCoordGen2(Ctx& c) {
