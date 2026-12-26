@@ -1,0 +1,66 @@
+Wide effect maps (0111) look a draw's textures up among the copies for every uniform fill. Only the
+copies that were ever drawn as such a map are now: none at 4:3, a few in widescreen, compared by
+address. The FIFO thread is the Switch's limit. Same picture.
+
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+index 708c6e9..6ab16e6 100644
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -271,6 +271,13 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+                          static_cast<u32>(src.width) * 20 >= logical_fb_size().x * 9;
+   }
+   current.tapScale = wide > 1.f && fromCopy ? 1.f / wide : 1.f;
++  if (auto& maps = g_gxState.tapMaps; current.tapScale < 1.f && g_gxState.tapMapCount <= maps.size() &&
++      std::find(maps.begin(), maps.begin() + g_gxState.tapMapCount, dest) == maps.begin() + g_gxState.tapMapCount) {
++    if (g_gxState.tapMapCount < maps.size()) {
++      maps[g_gxState.tapMapCount] = dest;
++    }
++    ++g_gxState.tapMapCount;
++  }
+ 
+   const auto clearColor = clear && g_gxState.colorUpdate;
+   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
+diff --git a/lib/gx/gx.cpp b/lib/gx/gx.cpp
+index 64e806e..27a1ed6 100644
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -484,6 +484,11 @@ gfx::ClipRect map_wide_copy_rect(const gfx::ClipRect& logicalRect, float f) noex
+ 
+ const std::array<Mat3x4<float>, MaxTexMtx>& draw_tex_mtxs(const ShaderInfo& info) noexcept {
+   static std::array<Mat3x4<float>, MaxTexMtx> out;
++  const auto& maps = g_gxState.tapMaps;
++  const u32 known = g_gxState.tapMapCount;
++  if (known == 0) {
++    return g_gxState.texMtxs;
++  }
+   std::array<float, MaxTexCoord> scale;
+   scale.fill(1.f);
+   bool any = false;
+@@ -494,7 +499,11 @@ const std::array<Mat3x4<float>, MaxTexMtx>& draw_tex_mtxs(const ShaderInfo& info
+     }
+     const auto tc = static_cast<u32>(st.texCoordId) & 7;
+     const auto map = static_cast<u32>(st.texMapId) & 7;
+-    const auto it = g_gxState.copyTextures.find(g_gxState.loadedTextures[map].data);
++    const void* data = g_gxState.loadedTextures[map].data;
++    if (known <= maps.size() && std::find(maps.begin(), maps.begin() + known, data) == maps.begin() + known) {
++      continue;
++    }
++    const auto it = g_gxState.copyTextures.find(data);
+     if (it != g_gxState.copyTextures.end() && it->second.tapScale < 1.f) {
+       scale[tc] = it->second.tapScale;
+       any = true;
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index 4d45149..cb4119c 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -483,6 +483,10 @@ struct GXState {
+   std::array<bool, 32> scratchWide{};
+   std::array<float, 32> scratchWideDrawn{};
+   float scratchCurrentWide = 0.f;
++  // The copies that ever were such a map (CopyTextureRef::tapScale < 1): the only ones draw_tex_mtxs
++  // has to look up, for every draw's uniforms. More than fit: it looks all of them up.
++  std::array<const void*, 8> tapMaps{};
++  u32 tapMapCount = 0;
+   GXTexFmt texCopyFmt;
+   u32 texCopyDstWidth = 0;
+   u32 texCopyDstHeight = 0;

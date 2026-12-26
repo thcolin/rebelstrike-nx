@@ -401,7 +401,7 @@ index 2af2f96..9651088 100644
    {
      std::lock_guard lk(s_registryMutex);
 diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
-index 7bb8102..a732ecd 100644
+index eacd4e8..b346502 100644
 --- a/lib/gx/command_processor.cpp
 +++ b/lib/gx/command_processor.cpp
 @@ -23,6 +23,7 @@
@@ -412,7 +412,7 @@ index 7bb8102..a732ecd 100644
  #include <cstring>
  #include <span>
  #include <vector>
-@@ -794,6 +795,9 @@ struct ZFreezeRef {
+@@ -876,6 +877,9 @@ struct ZFreezeRef {
    gfx::Viewport vp;
  };
  ZFreezeRef sZRef;
@@ -422,7 +422,7 @@ index 7bb8102..a732ecd 100644
  
  Mat4x4<float> shader_projection() noexcept {
    // the projection as fill_uniform hands it to the vertex shader
-@@ -902,6 +906,39 @@ bool reads_nbt_cache(GXVtxFmt fmt) noexcept {
+@@ -984,6 +988,39 @@ bool reads_nbt_cache(GXVtxFmt fmt) noexcept {
    return false;
  }
  
@@ -462,7 +462,7 @@ index 7bb8102..a732ecd 100644
  void update_zfreeze_plane() noexcept {
    auto& z = sZRef;
    if (!z.pending) {
-@@ -912,6 +949,7 @@ void update_zfreeze_plane() noexcept {
+@@ -994,6 +1031,7 @@ void update_zfreeze_plane() noexcept {
    for (u32 i = 0; i < 3; ++i) {
      Vec4<float> pos;
      if (!layout_position(z.layout, z.verts.data() + i * z.vtxSize, pos)) {
@@ -470,7 +470,7 @@ index 7bb8102..a732ecd 100644
        return;
      }
      const Vec4<float> mv = transform(z.mtx[i], pos);
-@@ -924,23 +962,34 @@ void update_zfreeze_plane() noexcept {
+@@ -1006,23 +1044,34 @@ void update_zfreeze_plane() noexcept {
        clip[2] = std::clamp(clip[3] * z.depthBase + clip[2] * z.depthRange, 0.0, clip[3]);
      }
      if (clip[3] == 0.0) {
@@ -506,7 +506,7 @@ index 7bb8102..a732ecd 100644
    g_gxState.zFreezePlane = {static_cast<float>(a), static_cast<float>(b), static_cast<float>(c), 0.f};
    ++g_gxState.zFreezePlaneGen;
  }
-@@ -1332,6 +1381,30 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+@@ -1414,6 +1463,30 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
      if (sDrawCache.zFreezePlaneGen != g_gxState.zFreezePlaneGen) {
        g_gxState.dirty |= DirtyUniform;
      }
@@ -903,10 +903,10 @@ index c7a319a..457875a 100644
  // Out-of-line slow path: grows internal buffer then appends data
  void write_data_grow(const void* data, uint32_t length);
 diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
-index 812c433..6f7ad37 100644
+index 5ce4121..31d52ba 100644
 --- a/lib/gx/shader.cpp
 +++ b/lib/gx/shader.cpp
-@@ -835,6 +835,13 @@ auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8
+@@ -850,6 +850,13 @@ auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8
    } else if (diffFn == GX_DF_CLAMP) {
      lightDiffFn = "max(0.0, dot(ldir, mv_nrm))"sv;
    }
@@ -921,7 +921,7 @@ index 812c433..6f7ad37 100644
      {{
        var lighting = {5};
 diff --git a/lib/gx/texture.cpp b/lib/gx/texture.cpp
-index 5adda91..299e8c8 100644
+index 6d7f47f..caa571f 100644
 --- a/lib/gx/texture.cpp
 +++ b/lib/gx/texture.cpp
 @@ -17,6 +17,7 @@
@@ -948,6 +948,19 @@ index 5adda91..299e8c8 100644
    const auto streamingStats = gfx::texture_replacement::process_streaming();
    s_stats.pendingLoads = streamingStats.pendingLoads;
    s_stats.publishes = streamingStats.publishes;
+diff --git a/lib/webgpu/gpu.cpp b/lib/webgpu/gpu.cpp
+index 4a302ab..a84a7d4 100644
+--- a/lib/webgpu/gpu.cpp
++++ b/lib/webgpu/gpu.cpp
+@@ -901,7 +901,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+         }
+         requiredFeatures.push_back(feature);
+       }
+-#ifdef WEBGPU_DAWN
++#if defined(WEBGPU_DAWN) && !defined(__SWITCH__)  // RL-NX: a lock on every call; the Switch's Dawn draws nothing
+       // Aurora uses the device from several threads at once: the GX FIFO worker creates bind
+       // groups, textures and samplers while the render worker encodes and submits (its passes
+       // create bind groups of their own, and command buffers it drops release them) and pipeline
 diff --git a/tests/gx_fifo_test.cpp b/tests/gx_fifo_test.cpp
 index f897896..b625e72 100644
 --- a/tests/gx_fifo_test.cpp
