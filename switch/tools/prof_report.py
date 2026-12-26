@@ -227,7 +227,7 @@ def main():
     for role in sorted(other):
         n = sum(other[role].values())
         print("\nRole %d (%s): %d samples, %.2f ms/frame" % (role, role_names.get(role, "?"), n, n / frames))
-        for f, c in other[role].most_common(12):
+        for f, c in other[role].most_common(int(os.environ.get("RL_NX_ROLE_TOP", "12"))):
             print("%7d %5.1f%% %8.3f  %s" % (c, 100.0 * c / n, c / frames, f))
 
     # Lock waits (threads blocked in libnx mutexLock): which mutex, and the call chain.
