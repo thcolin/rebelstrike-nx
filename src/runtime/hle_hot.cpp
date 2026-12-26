@@ -11,7 +11,8 @@
 //
 // An operand that is not one mapped host block (a VM page not in the TLB, a range crossing a page, IO) runs the
 // recompiled body (<fn>_orig), which also takes the page fault the game's handler must see. hooks.txt marks these
-// "abi" hooks: callers keep the summary of the recompiled body. R2_NATIVE_HOT=0 runs the recompiled bodies.
+// "abi" hooks: callers keep the summary of the recompiled body.
+// R2_NATIVE_HOT=0 runs the recompiled bodies, R2_NATIVE_HOT=-8003EBA8,-8003FA74 those of the addresses listed.
 #include "funcs.h"
 #include "hw/gx_fifo.h"
 
@@ -20,6 +21,7 @@
 #define R2_HOT 1
 #include <arm_neon.h>
 #include <cstdlib>
+#include <cstring>
 
 #pragma clang fp contract(off)  // no fusing beyond the explicit vfma
 #endif
@@ -27,14 +29,6 @@
 namespace rt {
 #if defined(R2_HOT)
 namespace {
-
-int s_native = -1;  // R2_NATIVE_HOT, read at the first call (settings.cfg is loaded by then)
-[[gnu::noinline]] bool nativeInit() {
-    const char* e = getenv("R2_NATIVE_HOT");
-    s_native = !(e && *e == '0');
-    return s_native;
-}
-inline bool native() { return s_native > 0 || (s_native < 0 && nativeInit()); }
 
 // Host pointer for n bytes at guest address a, or null when they are not one mapped host block (hle_mtx.cpp rangePtr)
 inline const u8* rdPtr(u32 a, u32 n) {
@@ -772,6 +766,97 @@ bool gridStrips(Ctx& c) {
     return true;
 }
 
+// --- grass tiles ---------------------------------------------------------------------------------------------------
+// 0x7F36B53C: the index of tile (r4, r5) in the hash table r3 (+16 buckets, +20 their number, +24 nodes of 16 bytes: x,
+// z, next, previous, index), or 0xFFFF. Every probe that fails is followed by the next one: h, h, h + 1, h, h + 4, h,
+// h + 9 ... for as many probes as there are buckets, and an empty bucket does not end the search. Here the bucket h is
+// read once, and where a tile was found is remembered: the chain of that bucket is read first, from the game's memory,
+// so a tile that moved or left is searched again. A tile is in the table once (0x7F36B880 inserts it after a search
+// that failed), so the first match is the match. r6 is the number of the probe that found it.
+struct TileMemo {
+    u32 table, x, z;
+    u16 count, home, bucket, probe;
+};
+TileMemo s_tiles[1024];
+
+constexpr u32 kNone = 0xFFFF;
+struct TileTable {
+    u8* const M = memBase();
+    const u32 buckets, nodes;
+    const u64 key;
+    u32 last = kNone;  // the last node read
+    // the node of the tile in a bucket's chain
+    bool inBucket(u32 bucket) {
+        u32 n = rd16V(M, buckets + 2 * bucket);
+        while (n != kNone) {
+            last = n;
+            if (rd64V(M, nodes + 16 * n) == key) return true;
+            n = rd16V(M, nodes + 16 * n + 8);
+        }
+        return false;
+    }
+};
+bool tileFind(Ctx& c) {
+    u8* const M = memBase();
+    const u32 table = c.r[3], x = c.r[4], z = c.r[5];
+    const u32 count = rd16V(M, table + 20);
+    if (count < 3) return false;
+    TileTable t{.buckets = rd32V(M, table + 16), .nodes = rd32V(M, table + 24), .key = (u64(x) << 32) | z};
+    TileMemo& m = s_tiles[(x + 32 * z) % 1024];
+    u32 home, probe;
+    bool found = m.table == table && m.x == x && m.z == z && m.count == count && t.inBucket(m.bucket);
+    if (found) {
+        home = m.home, probe = m.probe;
+    } else {
+        home = u32(((u64(x | u32(s32(z) >> 31)) << 32) | z) % count);
+        t.last = kNone;
+        found = t.inBucket(home);
+        const u32 homeLast = t.last;
+        probe = 1;
+        u32 bucket = home, lastProbe = 0;
+        if (!found) {
+            t.last = kNone;
+            for (u32 step = 1, p = 4; p < count; step += 2, p += 2) {  // home + 1, + 4, + 9 ...
+                bucket += step;
+                if (bucket >= count) bucket -= count;
+                const u32 before = t.last;
+                t.last = kNone;
+                found = t.inBucket(bucket);
+                if (t.last == kNone) t.last = before;
+                else lastProbe = p;
+                if (found) {
+                    probe = p;
+                    break;
+                }
+            }
+        }
+        if (found) {
+            m = {table, x, z, u16(count), u16(home), u16(bucket), u16(probe)};
+        } else {
+            const u32 lastHome = (count - 1) - (count % 2);  // the last odd probe reads the home bucket again
+            if (homeLast != kNone && lastHome > lastProbe) t.last = homeLast;
+            if (t.last == kNone) return false;  // nothing read: registers of the 64-bit division would remain
+            probe = count;
+        }
+    }
+    const u32 node = t.nodes + 16 * t.last;
+    const u32 end = count - 1, offset = (end & 1) * (end >> 1) * (end >> 1) + home;  // of the probe after the last
+    c.r[0] = c.lr;
+    c.r[3] = found ? rd16V(M, node + 12) : kNone;
+    c.r[4] = found ? t.last : offset % count;
+    c.r[5] = kNone;
+    c.r[6] = probe;
+    c.r[7] = 16 * t.last;
+    c.r[8] = kNone;
+    c.r[9] = found ? 16 * t.last : offset;
+    c.r[10] = t.nodes;
+    c.r[11] = found ? node : count;
+    c.r[12] = home;
+    c.cr[0] = 2;
+    c.cr[1] &= 0xFD;
+    return true;
+}
+
 }  // namespace
 #endif  // R2_HOT
 
@@ -798,13 +883,33 @@ bool gridStrips(Ctx& c) {
     X(8003F6F4, (gridStrips<8, 18>)) \
     X(8003F804, (gridStrips<4, 10>)) \
     X(8003F8B4, (gridStrips<2, 6>)) \
-    X(8003F934, (gridStrips<1, 4>))
+    X(8003F934, (gridStrips<1, 4>)) \
+    X(7F36B53C, tileFind)
 
 #if defined(R2_HOT)
-#define R2_NATIVE(addr, fn)                       \
-    void hle_##addr(Ctx& c) {                     \
-        if (native() && fn(c)) [[likely]] return; \
-        f_##addr##_orig(c);                       \
+namespace {
+enum Routine {
+#define R2_ID(addr, fn) k##addr,
+    R2_NATIVES(R2_ID)
+#undef R2_ID
+    kRoutines
+};
+enum : u8 { kUnread, kNative, kRecompiled };
+u8 s_state[kRoutines];
+[[gnu::noinline]] bool readState(Routine r, const char* addr) {  // at the first call: settings.cfg is loaded by then
+    const char* e = getenv("R2_NATIVE_HOT");
+    const bool off = e && (*e == '0' || strstr(e, addr));
+    s_state[r] = off ? kRecompiled : kNative;
+    return !off;
+}
+inline bool native(Routine r, const char* addr) {
+    return s_state[r] == kNative || (s_state[r] == kUnread && readState(r, addr));
+}
+}  // namespace
+#define R2_NATIVE(addr, fn)                                          \
+    void hle_##addr(Ctx& c) {                                        \
+        if (native(k##addr, "-" #addr) && fn(c)) [[likely]] return;  \
+        f_##addr##_orig(c);                                          \
     }
 #else
 #define R2_NATIVE(addr, fn) \

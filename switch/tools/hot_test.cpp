@@ -6,7 +6,7 @@
 // check: random and edge inputs (denormals, infinities, NaN, unaligned addresses, ranges over a page edge, the end of the
 // arena or of the locked cache, unmapped pages, the uncached view); every register, every byte of the memory in play and
 // every byte sent to the pipe must match. Two NaNs count as equal whatever their payload; the bytes below the stack
-// pointer and the registers listed with a routine (volatile, not stored at the recompiled body's return) do not count.
+// pointer, the word where a callee saves lr and the registers listed with a routine (volatile, not stored at the recompiled body's return) do not count.
 #include "funcs.h"
 #include "hw/gx_fifo.h"
 #include "perfmon.h"
@@ -221,7 +221,7 @@ static int diff(const Routine& r, const Out& a, const Out& b, bool show) {
     }
     if (a.c.lr != b.c.lr) say("lr: %08X, native %08X", a.c.lr, b.c.lr);
     if (a.c.ctr != b.c.ctr && !isFree(r, "ctr")) say("ctr: %08X, native %08X", a.c.ctr, b.c.ctr);
-    if (a.c.ca != b.c.ca) say("ca: %u, native %u", a.c.ca, b.c.ca);
+    if (a.c.ca != b.c.ca && !isFree(r, "ca")) say("ca: %u, native %u", a.c.ca, b.c.ca);
     if (a.c.fpscr != b.c.fpscr) say("fpscr: %08X, native %08X", a.c.fpscr, b.c.fpscr);
     if (memcmp(a.c.gqr, b.c.gqr, sizeof a.c.gqr)) say("a GQR changed");
     if (a.pipe != b.pipe) {
@@ -232,9 +232,10 @@ static int diff(const Routine& r, const Out& a, const Out& b, bool show) {
     }
     const u8 *x = a.m.bytes.data(), *y = b.m.bytes.data();
     if (memcmp(x, y, a.m.bytes.size())) {
-        const size_t dead0 = kSp - kStack - 0x800, dead1 = kSp - kStack;  // below the stack pointer
+        // below the stack pointer, and the caller's word at sp + 4, where a callee saves lr
+        const size_t dead0 = kSp - kStack - 0x800, dead1 = kSp - kStack, lr0 = dead1 + 4, lr1 = lr0 + 4;
         for (size_t i = 0; i < a.m.bytes.size(); i++)
-            if (x[i] != y[i] && !(i >= dead0 && i < dead1) && !(i > 3 && i + 4 < a.m.bytes.size() && nanWord(x + i, y + i)))
+            if (x[i] != y[i] && !(i >= dead0 && i < dead1) && !(i >= lr0 && i < lr1) && !(i > 3 && i + 4 < a.m.bytes.size() && nanWord(x + i, y + i)))
                 say("memory byte %zx: %02X, native %02X", i, x[i], y[i]);
     }
     return bad;
@@ -252,7 +253,7 @@ static void prepare(const Routine& r, Ctx& c, Image& m) {
     for (int i = 0; i < 32; i++) c.r[i] = rnd(), c.f[i] = double(unit()), c.ps1[i] = double(unit());
     for (int i = 0; i < 8; i++) c.cr[i] = u8(1u << (1 + rnd(3)));
     c.ctr = rnd(), c.lr = rnd() & ~3u, c.ca = rnd(2);
-    c.r[1] = kSp;
+    c.r[1] = kSp, c.r[13] = 0x800A88A0;
     r.input(c);
     if (s_wild)  // some pages are not in the TLB, or only for reads
         for (u32 i = 0; i < kPages; i++)
@@ -408,6 +409,40 @@ static void stripInput(Ctx& c) {
     }
 }
 
+// --- grass tiles: a table filled and emptied as the game does (0x7F36B1F4, 0x7F36B3C0)
+static void tileInput(Ctx& c) {
+    static const u32 kCounts[] = {3, 4, 7, 16, 61, 64, 257, 509};
+    const bool fixed = rnd(4);  // the same address and size again and again: what the native remembers goes stale
+    const u32 count = !s_wild ? 509 : fixed ? 61 : kCounts[rnd(8)];
+    const u32 table = kData + 0x100, buckets = kData + 0x200 + (fixed ? 0 : 2 * rnd(4096)), nodes = kVmStart + 16 * rnd(8);
+    put32(table + 16, buckets), wr16(table + 20, count), put32(table + 24, nodes);
+    for (u32 i = 0; i < count; i++) wr16(buckets + 2 * i, 0xFFFF);
+    const u32 tiles = rnd(6) ? count * 3 / 4 : rnd(count);
+    std::vector<std::pair<u32, u32>> in;
+    auto search = [&](u32 x, u32 z, auto stop) {  // the probe order of 0x7F36B1F4
+        const u32 h = u32(((u64(x | u32(s32(z) >> 31)) << 32) | z) % count);
+        u32 b = h;
+        for (u32 p = 1; p < count; p++) {
+            if (stop(b)) return b;
+            b = ((p & 1) * (p >> 1) * (p >> 1) + h) % count;
+        }
+        return h;
+    };
+    const u32 side = s_wild && !rnd(4) ? 3 : 32;
+    for (u32 n = 0; n < tiles; n++) {
+        const u32 x = rnd(side) - side / 2, z = rnd(side) - side / 2, node = nodes + 16 * n;
+        if (std::find(in.begin(), in.end(), std::pair(x, z)) != in.end()) continue;
+        const u32 b = search(x, z, [&](u32 k) { return rd16(buckets + 2 * k) == 0xFFFF; });
+        put32(node, x), put32(node + 4, z), wr16(node + 8, rd16(buckets + 2 * b)), wr16(node + 12, rnd(0x8000));
+        wr16(buckets + 2 * b, n);
+        if (s_wild && !rnd(5)) wr16(buckets + 2 * b, rd16(node + 8));  // left since
+        else in.push_back({x, z});
+    }
+    c.r[3] = table;
+    const auto t = in.empty() || (s_wild && !rnd(3)) ? std::pair(rnd(side), rnd(side)) : in[rnd(u32(in.size()))];
+    c.r[4] = t.first, c.r[5] = t.second;
+}
+
 // counted_<address>: the recompiled body as hle_hot.cpp calls it (hot_test.sh)
 #define COUNTED(addr)                   \
     void rt::counted_##addr(Ctx& c) {   \
@@ -469,6 +504,7 @@ static void routines() {
     ROUTINE(8003F804, grids, 5000, grid);
     ROUTINE(8003F8B4, grids, 5000, grid);
     ROUTINE(8003F934, grids, 20000, grid);
+    ROUTINE(7F36B53C, "ca", 20000, tileInput);  // no compiled code reads the carry of a call
 }
 
 int main(int argc, char** argv) {

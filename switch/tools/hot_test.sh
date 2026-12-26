@@ -26,7 +26,7 @@ FLAGS=(-std=c++20 -O3 -D__SWITCH__ -fno-strict-aliasing -fwrapv -fno-math-errno 
 } > "$OUT/hooks.new"
 cmp -s "$OUT/hooks.new" "$OUT/hooks.h" || cp "$OUT/hooks.new" "$OUT/hooks.h"
 FILES=()
-for a in $HOOKS; do
+for a in $HOOKS 8001F104; do  # and what the recompiled bodies call: the 64-bit modulo
   FILES+=("$(grep -lE "^void f_$a(_orig)?\\(Ctx& (__restrict )?c\\) \\{$" "$GEN"/code_*.cpp)")
 done
 OBJS=()

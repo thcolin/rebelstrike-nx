@@ -105,3 +105,5 @@ hle     8003F8B4
 abi     8003F8B4
 hle     8003F934
 abi     8003F934
+hle     7F36B53C
+abi     7F36B53C
