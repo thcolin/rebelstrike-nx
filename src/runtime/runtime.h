@@ -168,6 +168,9 @@ bool discReadBegin(u64 off, u32 len, u32 seq);
 bool discReadTake(u32 seq, bool& ok, const u8*& data);
 std::string discAsyncState();     // the host's DVD read in flight, for diHistory ("" without one)
 bool diWaitingForHost();          // hw.cpp: a DI command's latency ended and its bytes are still being read
+bool aiCatchUpPending();          // hw/hw.cpp: an audio (AI) block is due and MusyX may take it (threads.cpp safepoint)
+bool aiCatchUpStep();             // hw/hw.cpp: start that block now if MusyX is ready for it
+std::string aiClockText();        // hw/hw.cpp: how late audio blocks came and how many were skipped, since the last call
 bool musyxDspBusy();              // RL-NX (hw/musyx_dsp.cpp): the DSP thread has a list its reply waits on
 // main.cpp: whether an image is the disc Red Two needs (Rogue Leader, USA, GSWE64 revision 0):
 // "" if so, else why not in a sentence; *what: what it is ("Star Wars Rogue Squadron II (GSWE64),
