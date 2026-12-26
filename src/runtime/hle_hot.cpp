@@ -317,6 +317,434 @@ bool stripBetween(Ctx& c) {
     return true;
 }
 
+// --- matrices, vectors, quaternions ------------------------------------------------------------------------------
+// GQR0 is plain floats (ctx.h gqr0Check). A matrix is 3 rows of 4; m[i] below is row i.
+using Quad = float32x4_t;  // two pairs, or a matrix row
+inline Ps ld(const u8* p) { return vreinterpret_f32_u8(vrev32_u8(vld1_u8(p))); }
+inline Quad ldq(const u8* p) { return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p))); }
+inline float lds(const u8* p) { return bflt(ld32be(p)); }
+inline Ps ldv2(const u8* p) { return ps(lds(p + 8), 1.0f); }  // the third element of a vector at p: psq_l 8(p), w = 1
+inline void st(u8* p, Ps v) { vst1_u8(p, vrev32_u8(vreinterpret_u8_f32(v))); }
+inline void stq(u8* p, Quad v) { vst1q_u8(p, vrev32q_u8(vreinterpretq_u8_f32(v))); }
+inline void sts(u8* p, float v) { st32be(p, fbits(v)); }
+inline Quad pair(Ps a, Ps b) { return vcombine_f32(a, b); }
+inline Ps lo(Quad v) { return vget_low_f32(v); }
+inline Ps hi(Quad v) { return vget_high_f32(v); }
+inline float ps0(Ps v) { return vget_lane_f32(v, 0); }
+inline float ps1(Ps v) { return vget_lane_f32(v, 1); }
+
+// registers n to n + 3, both halves
+inline void toCtx4(Ctx& c, u32 n, Quad a, Quad b) {
+    const Quad f = vuzp1q_f32(a, b), p = vuzp2q_f32(a, b);
+    vst1q_f64(&c.f[n], vcvt_f64_f32(lo(f)));
+    vst1q_f64(&c.f[n + 2], vcvt_high_f64_f32(f));
+    vst1q_f64(&c.ps1[n], vcvt_f64_f32(lo(p)));
+    vst1q_f64(&c.ps1[n + 2], vcvt_high_f64_f32(p));
+}
+inline void toCtx2(Ctx& c, u32 n, Quad a) {
+    vst1q_f64(&c.f[n], vcvt_f64_f32(vuzp1_f32(lo(a), hi(a))));
+    vst1q_f64(&c.ps1[n], vcvt_f64_f32(vuzp2_f32(lo(a), hi(a))));
+}
+
+inline Ps mul(Ps a, Ps c) { return vmul_f32(a, c); }
+inline Ps madd(Ps a, Ps c, Ps b) { return vfma_f32(b, a, c); }
+inline Ps msub(Ps a, Ps c, Ps b) { return vfma_f32(vneg_f32(b), a, c); }
+inline Ps muls0(Ps a, Ps c) { return vmul_lane_f32(a, c, 0); }
+inline Ps muls1(Ps a, Ps c) { return vmul_lane_f32(a, c, 1); }
+inline Ps madds0(Ps a, Ps c, Ps b) { return vfma_lane_f32(b, a, c, 0); }
+inline Ps madds1(Ps a, Ps c, Ps b) { return vfma_lane_f32(b, a, c, 1); }
+inline Ps merge00(Ps a, Ps b) { return vzip1_f32(a, b); }
+inline Ps merge01(Ps a, Ps b) { return vcopy_lane_f32(a, 1, b, 1); }
+inline Ps merge10(Ps a, Ps b) { return vext_f32(a, b, 1); }
+inline Ps merge11(Ps a, Ps b) { return vzip2_f32(a, b); }
+inline Ps sum0(Ps a, Ps c, Ps b) { return vcopy_lane_f32(vadd_f32(a, vrev64_f32(b)), 1, c, 1); }
+inline Ps sum1(Ps a, Ps c, Ps b) { return vcopy_lane_f32(vadd_f32(vrev64_f32(a), b), 0, c, 0); }
+
+inline u8 order(double a, double b) { return (a != a || b != b) ? 1 : a < b ? 8 : a > b ? 4 : 2; }
+inline void compared(Ctx& c, u8 last) { c.fpscr = (c.fpscr & ~0xF000u) | (u32(last) << 12); }
+
+// 0x8003EBA8: r3 = r4 * r5 for 3x4 matrices
+bool mtxConcat(Ctx& c) {
+    const u8 *pa = rdPtr(c.r[4], 48), *pb = rdPtr(c.r[5], 48);
+    u8* pd = wrPtr(c.r[3], 48);
+    if (!pa || !pb || !pd) return false;
+    const Quad a0 = ldq(pa), a1 = ldq(pa + 16), a2 = ldq(pa + 32);
+    const Quad b0 = ldq(pb), b1 = ldq(pb + 16), b2 = ldq(pb + 32);
+    const Ps unit = ld(arenaPtr(0x8005F604u));  // 0, 1
+    auto row = [&](Quad a) {
+        const Quad x = vfmaq_laneq_f32(vfmaq_laneq_f32(vmulq_laneq_f32(b0, a, 0), b1, a, 1), b2, a, 2);
+        return pair(lo(x), vfma_laneq_f32(hi(x), unit, a, 3));
+    };
+    const Quad r0 = row(a0), r1 = row(a1), r2 = row(a2);
+    stq(pd, r0), stq(pd + 16, r1), stq(pd + 32, r2);
+    c.r[6] = 0x8005F604u;
+    toCtx4(c, 0, pair(hi(r2), hi(a0)), pair(lo(r2), hi(a1)));
+    toCtx4(c, 4, a2, b0);
+    toCtx4(c, 8, b1, b2);
+    toCtx2(c, 12, r0);
+    vst1q_f64(&c.ps1[14], vcvt_f64_f32(vuzp2_f32(lo(r1), hi(r1))));  // f14, f15 and f31 are saved, not their ps1
+    c.ps1[31] = double(ps1(unit));
+    return true;
+}
+
+// 0x8003E7A0: r3 = r4 * (r5, 1)
+bool mtxVec(Ctx& c) {
+    const u8 *pm = rdPtr(c.r[4], 48), *pv = rdPtr(c.r[5], 12);
+    u8* pd = wrPtr(c.r[3], 12);
+    if (!pm || !pv || !pd) return false;
+    const Quad m0 = ldq(pm), m1 = ldq(pm + 16), m2 = ldq(pm + 32);
+    const Ps v = ld(pv), w = ldv2(pv);
+    const Ps x = madd(w, hi(m0), mul(v, lo(m0))), y = madd(w, hi(m1), mul(v, lo(m1))), z = madd(w, hi(m2), mul(v, lo(m2)));
+    const Ps x1 = sum0(x, x, x), y1 = sum0(y, y, y), z1 = sum0(z, z, z);
+    st(pd, merge00(x1, y1)), sts(pd + 8, ps0(z1));
+    toCtx4(c, 0, m0, m1);
+    toCtx4(c, 4, m2, pair(v, w));
+    toCtx2(c, 8, pair(x1, y1));
+    toCtx(c, 10, z1);
+    return true;
+}
+
+// 0x8003E710: r3 = r4 * (r5 * (r6, 1), 1)
+bool mtxVec2(Ctx& c) {
+    const u8 *pa = rdPtr(c.r[5], 48), *pv = rdPtr(c.r[6], 12), *pb = rdPtr(c.r[4], 48);
+    u8* pd = wrPtr(c.r[3], 12);
+    if (!pa || !pv || !pb || !pd) return false;
+    const Ps v = ld(pv), w = ldv2(pv);
+    const Ps x = madd(w, ld(pa + 8), mul(v, ld(pa))), y = madd(w, ld(pa + 24), mul(v, ld(pa + 16)));
+    const Ps z = madd(w, ld(pa + 40), mul(v, ld(pa + 32)));
+    const Ps xy = sum0(x, sum1(y, y, y), x), zw = sum0(z, w, z);
+    const Quad m0 = ldq(pb), m1 = ldq(pb + 16), m2 = ldq(pb + 32);
+    const Ps p = madd(zw, hi(m0), mul(xy, lo(m0))), q = madd(zw, hi(m1), mul(xy, lo(m1)));
+    const Ps r = madd(zw, hi(m2), mul(xy, lo(m2)));
+    const Ps p1 = sum0(p, p, p), q1 = sum0(q, q, q), r1 = sum0(r, r, r);
+    st(pd, merge00(p1, q1)), sts(pd + 8, ps0(r1));
+    toCtx4(c, 0, m0, m1);
+    toCtx4(c, 4, m2, pair(p1, r1));
+    toCtx2(c, 8, pair(xy, q1));
+    toCtx(c, 10, zw);
+    return true;
+}
+
+// 0x8003F0E4: r3 = is the sphere (center r3, f1 = minus its radius) inside the volume r4 (two groups of planes)
+bool sphereInside(Ctx& c) {
+    const u8 *pv = rdPtr(c.r[3], 12), *pm = rdPtr(c.r[4], 80);
+    if (!pv || !pm) return false;
+    const Ps f1 = vdup_n_f32(bflt(d2s(c.f[1])));
+    const Ps xy = ld(pv), z = ldv2(pv);
+    const Quad p0 = ldq(pm), p1 = ldq(pm + 16), p2 = ldq(pm + 32), p3 = ldq(pm + 48);
+    auto planes = [&](Quad a, Quad b) { return madds0(hi(b), xy, madds1(lo(b), xy, madds0(hi(a), z, lo(a)))); };
+    Ps d = planes(p0, p1);
+    c.cr[0] = order(ps0(d), ps0(f1));
+    c.cr[1] = order(ps1(d), ps0(f1));
+    u8 last = c.cr[1];
+    c.r[3] = 0;
+    if ((c.cr[0] & c.cr[1]) == 8) {
+        d = planes(p2, p3);
+        const Ps s = mul(ld(pm + 64), xy), t = mul(ld(pm + 72), z);
+        const Ps s1 = sum0(s, s, s), t1 = sum0(t, t, t);
+        c.cr[0] = order(ps0(d), ps0(f1));
+        c.cr[1] = last = order(ps1(d), ps0(f1));
+        const double f9 = double(ps0(s1)) + double(ps0(t1));
+        if ((c.cr[0] & c.cr[1]) == 8) {
+            c.cr[0] = last = order(f9, ps0(f1));
+            c.r[3] = c.cr[0] == 8;
+        }
+        toCtx2(c, 9, pair(s1, t1));
+        c.f[9] = f9;
+    }
+    compared(c, last);
+    toCtx4(c, 1, pair(f1, xy), pair(z, d));
+    toCtx4(c, 5, pair(hi(p3), lo(p3)), pair(hi(p2), lo(p2)));
+    return true;
+}
+
+// 0x8003F08C: r3 = is the point r3 at least f1 inside the frustum r4 (depth +80, then the slopes of its sides)
+bool pointInside(Ctx& c) {
+    const u8 *pv = rdPtr(c.r[3], 12), *pm = rdPtr(c.r[4], 100);
+    if (!pv || !pm) return false;
+    const double f1 = c.f[1];
+    const Ps xy = ld(pv), z = ldv2(pv);
+    const double far = double(lds(pm + 80)), f4 = far - f1;
+    toCtx2(c, 2, pair(xy, z));
+    c.f[4] = f4;
+    c.ps1[4] = far;
+    c.r[3] = 0;
+    u8 last = c.cr[0] = order(ps0(z), f1);
+    if (last == 8) {
+        const Ps f5 = ld(pm + 84), f7 = ld(pm + 92);
+        last = c.cr[0] = order(ps0(z), f4);
+        if (last != 4) {
+            toCtx(c, 5, f5);
+            toCtx(c, 7, f7);
+        } else {
+            const Ps f6 = vneg_f32(f5), f9 = vcvt_f32_f64(vmulq_n_f64(vcvt_f64_f32(z), f1));
+            const Ps side = vbsl_f32(vcgez_f32(xy), f5, f6);
+            const Ps f8 = madds0(f7, z, mul(side, xy));
+            c.cr[0] = order(ps0(f8), f1);
+            c.cr[1] = last = order(ps1(f8), ps1(f9));
+            c.r[3] = (c.cr[0] & c.cr[1]) == 8;
+            toCtx4(c, 5, pair(side, f6), pair(f7, f8));
+            toCtx(c, 9, f9);
+        }
+    }
+    compared(c, last);
+    return true;
+}
+
+// 0x8004136C: r4 = the 4x3 matrix r3 transposed, its first three rows scaled by r3[16] unless that is 1; returns r4
+bool mtxFromObject(Ctx& c) {
+    const u8* pm = rdPtr(c.r[3], 68);
+    u8* pd = wrPtr(c.r[4], 48);
+    if (!pm || !pd) return false;
+    const Ps scale = ps(lds(pm + 64), 1.0f);
+    Quad m0 = ldq(pm), m1 = ldq(pm + 16);
+    Ps f4 = ld(pm + 32);
+    const Ps f5 = ld(pm + 40);
+    const u8 cr = c.cr[0] = order(ps0(scale), 1.0);
+    compared(c, cr);
+    if (!(cr & 2)) {
+        m0 = vmulq_lane_f32(m0, scale, 0);
+        m1 = vmulq_lane_f32(m1, scale, 0);
+        f4 = mul(f4, scale);
+    }
+    const Ps f0 = lo(m0), f1 = hi(m0), f2 = lo(m1), f3 = hi(m1);
+    const Quad r0 = pair(merge01(f0, f1), merge01(f3, f4)), r1 = pair(merge10(f0, f2), merge10(f3, f5));
+    const Quad r2 = pair(merge01(f1, f2), merge01(f4, f5));
+    stq(pd, r0), stq(pd + 16, r1), stq(pd + 32, r2);
+    c.r[3] = c.r[4];
+    toCtx4(c, 0, m0, m1);
+    toCtx2(c, 4, pair(f4, f5));
+    toCtx(c, 6, scale);
+    toCtx4(c, 7, r0, r1);
+    toCtx2(c, 11, r2);
+    return true;
+}
+
+// 0x8003EB74: r3 = r4 x r5
+bool vecCross(Ctx& c) {
+    const u8 *pa = rdPtr(c.r[4], 12), *pb = rdPtr(c.r[5], 12);
+    u8* pd = wrPtr(c.r[3], 12);
+    if (!pa || !pb || !pd) return false;
+    const Ps f1 = ld(pa), f2 = ld(pa + 4), f3 = ld(pb), f4 = ld(pb + 4);
+    const Ps f6 = muls0(f2, f3), f7 = muls0(f4, f1);
+    const Ps f5 = msub(f1, f4, mul(f2, f3)), f8 = vsub_f32(f6, f7);
+    const Ps f9 = merge11(f5, f8);
+    st(pd, f9), sts(pd + 8, ps0(f5));
+    toCtx4(c, 1, pair(f1, f2), pair(f3, f4));
+    toCtx4(c, 5, pair(f5, f6), pair(f7, f8));
+    toCtx(c, 9, f9);
+    return true;
+}
+
+// 0x8003E978: r3, r4 = the 3x3 part of the matrix r5 times the vectors r6, r7, plus its last column for r6 only
+bool mtxVecPair(Ctx& c) {
+    const u8 *pm = rdPtr(c.r[5], 48), *pu = rdPtr(c.r[6], 12), *pv = rdPtr(c.r[7], 12);
+    u8 *pd = wrPtr(c.r[3], 12), *pe = wrPtr(c.r[4], 12);
+    if (!pm || !pu || !pv || !pd || !pe) return false;
+    const Quad m0 = ldq(pm), m1 = ldq(pm + 16);
+    const Ps m2 = ld(pm + 32), f5 = ld(pm + 40);
+    const Ps f0 = merge00(lo(m0), lo(m1)), f1 = merge11(lo(m0), lo(m1));
+    const Ps f2 = merge00(hi(m0), hi(m1)), f3 = merge11(hi(m0), hi(m1)), f4 = merge10(m2, m2);
+    const Ps f7 = ld(pu + 4), f6 = ld(pu), f11 = ld(pv + 4), f10 = ld(pv);
+    const Ps f9 = madds0(f4, f6, madds0(f6, f4, madds0(f7, f5, f5)));
+    const Ps f8 = madds0(f0, f6, madds0(f1, f7, madds1(f2, f7, f3)));
+    const Ps f13 = madds0(f4, f10, madds0(f10, f4, muls0(f11, f5)));
+    const Ps f12 = madds0(f0, f10, madds0(f1, f11, muls1(f2, f11)));
+    st(pd + 4, f9), st(pd, f8);
+    st(pe + 4, f13), st(pe, f12);
+    toCtx4(c, 0, pair(f0, f1), pair(f2, f3));
+    toCtx4(c, 4, pair(f4, f5), pair(f6, f7));
+    toCtx4(c, 8, pair(f8, f9), pair(f10, f11));
+    toCtx2(c, 12, pair(f12, f13));
+    return true;
+}
+
+// 0x8003E244: r3 = r4 * r5 for quaternions (x, y, z, w)
+bool quatMul(Ctx& c) {
+    const u8 *pa = rdPtr(c.r[4], 16), *pb = rdPtr(c.r[5], 16);
+    u8* pd = wrPtr(c.r[3], 16);
+    if (!pa || !pb || !pd) return false;
+    const Ps f1 = ld(pa), f3 = ld(pb), f2 = ld(pa + 8), f4 = ld(pb + 8);
+    const Ps dotXy = mul(f1, f3), dotZw = mul(f2, f4);
+    const Ps f6 = sum0(dotZw, dotZw, sum1(dotXy, dotXy, dotXy));
+    const Ps f13 = merge00(f4, f3), f8 = merge10(f3, f4);
+    const Ps f7 = mul(merge00(f2, f1), f8), f5 = muls1(f3, f1);
+    const Ps f9 = vsub_f32(mul(merge10(f1, f2), f13), f7);
+    const Ps f10 = vsub_f32(muls1(f1, f3), f5);
+    const Ps f0 = vsub_f32(merge10(f6, f6), f6);
+    const Ps f11 = vadd_f32(madds1(f1, f4, muls1(f3, f2)), f9);
+    const Ps f12 = vadd_f32(madds1(f2, f4, muls1(f4, f2)), f10);
+    st(pd, f11), st(pd + 8, merge00(f12, f0));
+    toCtx4(c, 0, pair(f0, f1), pair(f2, f3));
+    toCtx4(c, 4, pair(f4, f5), pair(f6, f7));
+    toCtx4(c, 8, pair(f8, f9), pair(f10, f11));
+    toCtx2(c, 12, pair(f12, f13));
+    return true;
+}
+
+// 0x80038C48: a quaternion (r3) from the sines (r4) and cosines (r5) of three half angles
+bool quatFromAngles(Ctx& c) {
+    const u8 *ps_ = rdPtr(c.r[4], 12), *pc = rdPtr(c.r[5], 12);
+    u8* pd = wrPtr(c.r[3], 16);
+    if (!ps_ || !pc || !pd) return false;
+    const Ps f0 = ld(ps_), f2 = ld(pc), f3 = vdup_n_f32(lds(pc + 8));
+    const float s2 = lds(ps_ + 8);
+    const Ps f1 = ps(-s2, s2), f7 = ps(s2, -s2);
+    const Ps f6 = merge00(vneg_f32(f0), f2);
+    const Ps f4 = mul(merge10(f2, f2), f0), f5 = mul(merge11(f0, f2), f6);
+    const Ps f41 = vrev64_f32(f4), f51 = vrev64_f32(f5);
+    const Ps f8 = madd(f41, f1, muls0(f4, f3)), f9 = madd(f51, f7, muls0(f5, f3));
+    stq(pd, pair(f8, f9));
+    toCtx4(c, 0, pair(f0, f1), pair(f2, f3));
+    toCtx4(c, 4, pair(f41, f51), pair(f6, f7));
+    toCtx2(c, 8, pair(f8, f9));
+    return true;
+}
+
+// 0x80039038: the matrix r3 of a part of a model: scale r5, rotation r7 (quaternion), position r8, about the pivot r4
+// with the offset r6
+bool mtxFromParts(Ctx& c) {
+    const u8 *pPivot = rdPtr(c.r[4], 12), *pScale = rdPtr(c.r[5], 12), *pOffset = rdPtr(c.r[6], 12);
+    const u8 *pQuat = rdPtr(c.r[7], 16), *pPos = rdPtr(c.r[8], 12);
+    u8* pd = wrPtr(c.r[3], 48);
+    if (!pPivot || !pScale || !pOffset || !pQuat || !pPos || !pd) return false;
+    const u8* k = arenaPtr(0x80038C28u);
+    const Ps f22 = ld(k), f23 = ld(k + 8), f24 = ld(k + 16), f25 = ld(k + 24);
+    const Ps q0 = ld(pQuat), q1 = ld(pQuat + 8), f26 = ld(pScale), f27 = ldv2(pScale);
+    const Ps n0 = mul(q0, q0), n1 = mul(q1, q1);
+    float s = 1.0f / ((ps0(n0) + ps1(n0)) + (ps0(n1) + ps1(n1)));
+    s = s + s;
+    const Ps a = vmul_n_f32(q0, s), b = vmul_n_f32(q1, s);
+    const Ps f10a = muls1(a, q1), f11a = muls1(b, q1), f12a = muls0(a, q0), f13a = muls0(b, q0);
+    const Ps f15a = mul(q1, b), f14a = mul(merge11(q0, q0), merge10(a, b));
+    const Ps f16 = vsub_f32(f24, vadd_f32(merge00(f14a, f11a), mul(merge01(f15a, f12a), f23)));
+    const Ps f18 = vsub_f32(f25, mul(vadd_f32(merge10(f12a, f12a), merge00(f11a, f15a)), f22));
+    const Ps f20 = vadd_f32(merge01(f13a, f14a), mul(merge10(f10a, f10a), f22));
+    const Ps f21 = vdup_n_f32(ps0(f24) - (ps0(f12a) + ps0(f14a)));
+    const Ps f17 = ps(ps0(f13a) + ps1(f10a), ps1(f24));
+    const Ps f19 = vrev64_f32(madds0(f23, f10a, f14a));
+    const Ps f0 = madd(ld(pPivot), f26, ld(pOffset)), f1 = madd(ldv2(pPivot), f27, ldv2(pOffset));
+    const Ps pos = ld(pPos);
+    const float pos2 = lds(pPos + 8);
+    auto dot = [&](Ps m, Ps n, float t) {  // the translation of a row: m . f0 + (n * f1 + t)
+        const Ps u = mul(m, f0);
+        return (ps0(u) + ps1(u)) + (ps0(n) * ps0(f1) + t);
+    };
+    const float t0 = dot(f16, f17, ps0(pos)), t1 = dot(f18, f19, ps1(pos)), t2 = dot(f20, f21, pos2);
+    const Ps f8 = mul(f16, f26), f10 = mul(f18, f26), f12 = mul(f20, f26);
+    const Ps f9 = vset_lane_f32(t0, mul(f17, f27), 1), f11 = vset_lane_f32(t1, mul(f19, f27), 1);
+    const Ps f13 = vset_lane_f32(t2, mul(f21, f27), 1);
+    stq(pd, pair(f8, f9)), stq(pd + 16, pair(f10, f11)), stq(pd + 32, pair(f12, f13));
+    c.r[9] = 0x80038C28u;
+    const float n17 = ps0(f17) * ps0(f1), n19 = ps0(f19) * ps0(f1), n21 = ps0(f21) * ps0(f1);
+    toCtx4(c, 0, pair(f0, f1), pair(vdup_n_f32(t0), ps(n17 + ps0(pos), ps0(pos))));
+    toCtx4(c, 4, pair(vdup_n_f32(t1), ps(n19 + ps1(pos), ps1(pos))), pair(vdup_n_f32(t2), ps(n21 + pos2, pos2)));
+    toCtx4(c, 8, pair(f8, f9), pair(f10, f11));
+    toCtx2(c, 12, pair(f12, f13));
+    return true;
+}
+
+// Vector lengths, in double as the original's fmadd: frsqrte (exact here, ctx.h) and one Newton step with 3 and 0.5
+struct Length {
+    double x, y, z, sq, f7, f8, f9;
+    double three, half;
+    u8 cr;
+    explicit Length(const u8* p) : x(lds(p)), y(lds(p + 4)), z(lds(p + 8)) {
+        three = lds(arenaPtr(0x8005F5C8u));
+        half = lds(arenaPtr(0x8005F5CCu));
+        sq = __builtin_fma(z, z, __builtin_fma(y, y, x * x));
+        f7 = 1.0 / __builtin_sqrt(sq);
+        f8 = f7 * half;
+        f9 = f7 * f7;
+        cr = order(f8, f7);  // equal: 0 or infinite length
+    }
+    void toCtx(Ctx& c) const {
+        c.cr[0] = cr;
+        compared(c, cr);
+        c.f[2] = c.ps1[2] = x, c.f[3] = c.ps1[3] = y, c.f[4] = c.ps1[4] = z;
+        c.f[5] = c.ps1[5] = three, c.f[6] = c.ps1[6] = half;
+        c.f[7] = f7, c.f[8] = f8, c.f[9] = f9;
+    }
+    void refine() {
+        f9 = -__builtin_fma(sq, f9, -three);
+        f7 = f8 * f9;
+    }
+};
+inline void single(Ctx& c, u32 n, double v) { c.f[n] = c.ps1[n] = double(float(v)); }
+
+// 0x8003EDB8: f1 = |r3|
+bool vecLength(Ctx& c) {
+    const u8* p = rdPtr(c.r[3], 12);
+    if (!p) return false;
+    Length v(p);
+    c.r[4] = 0x80060000u;
+    c.f[1] = v.sq;
+    if (!(v.cr & 2)) {
+        v.refine();
+        single(c, 1, v.sq * v.f7);
+    }
+    v.toCtx(c);
+    return true;
+}
+// r3 = r4 / |r4|, f1 = |r4|
+inline void normalize(Ctx& c, u8* pd, Length& v) {
+    v.refine();
+    const float x = float(v.x * v.f7), y = float(v.y * v.f7), z = float(v.z * v.f7);
+    sts(pd, x), sts(pd + 4, y), sts(pd + 8, z);
+    v.x = x, v.y = y, v.z = z;
+    single(c, 1, v.sq * v.f7);
+    v.toCtx(c);
+}
+// 0x8003EE04: in place, a zero vector stays
+bool vecNormalize(Ctx& c) {
+    u8* p = wrPtr(c.r[3], 12);
+    if (!p) return false;
+    Length v(p);
+    c.r[4] = 0x80060000u;
+    if (!(v.cr & 2)) {
+        normalize(c, p, v);
+    } else {
+        c.f[1] = v.sq;
+        v.toCtx(c);
+    }
+    return true;
+}
+// 0x8003EE74: from r4 to r3, a zero vector gives the constant at 0x8005F5D0 (0)
+bool vecNormalizeTo(Ctx& c) {
+    const u8* p = rdPtr(c.r[4], 12);
+    u8* pd = wrPtr(c.r[3], 12);
+    if (!p || !pd) return false;
+    Length v(p);
+    c.r[5] = 0x80060000u;
+    if (!(v.cr & 2)) {
+        normalize(c, pd, v);
+    } else {
+        c.f[1] = v.sq;
+        v.toCtx(c);
+        const float zero = lds(arenaPtr(0x8005F5D0u));
+        for (u32 i = 0; i < 3; i++) sts(pd + 4 * i, zero);
+        single(c, 2, zero);
+    }
+    return true;
+}
+// 0x8003EEF8: in place, frsqrte alone
+bool vecNormalizeFast(Ctx& c) {
+    u8* p = wrPtr(c.r[3], 12);
+    if (!p) return false;
+    const Ps v = ld(p), sq = mul(v, v);
+    const double z = lds(p + 8);
+    const float f3 = float(__builtin_fma(z, z, double(ps0(sq))));
+    const double f2 = 1.0 / __builtin_sqrt(double(f3 + ps1(sq)));
+    const Ps f0 = vcvt_f32_f64(vmulq_n_f64(vcvt_f64_f32(v), f2));
+    const float f1 = float(z * f2);
+    st(p, f0), sts(p + 8, f1);
+    toCtx(c, 0, f0);
+    single(c, 1, f1);
+    c.f[2] = f2, c.ps1[2] = f3;
+    single(c, 3, f3);
+    return true;
+}
+
 // --- grid quads ----------------------------------------------------------------------------------------------------
 // 0x8003F6F4 (16x16 points), 0x8003F804 (8x8), 0x8003F8B4 (4x4), 0x8003F934 (one 2-wide strip): triangle strips whose
 // vertices are only indices, four times the same u16; r3 the first index, r4 the points per row
@@ -352,6 +780,21 @@ bool gridStrips(Ctx& c) {
     X(8003FA74, stripEdge) \
     X(8003FB34, stripAlong) \
     X(8003FDD0, stripBetween) \
+    X(8003EBA8, mtxConcat) \
+    X(8003E7A0, mtxVec) \
+    X(8003E710, mtxVec2) \
+    X(8003F0E4, sphereInside) \
+    X(8003F08C, pointInside) \
+    X(8004136C, mtxFromObject) \
+    X(8003EB74, vecCross) \
+    X(8003E978, mtxVecPair) \
+    X(8003E244, quatMul) \
+    X(80038C48, quatFromAngles) \
+    X(80039038, mtxFromParts) \
+    X(8003EDB8, vecLength) \
+    X(8003EE04, vecNormalize) \
+    X(8003EE74, vecNormalizeTo) \
+    X(8003EEF8, vecNormalizeFast) \
     X(8003F6F4, (gridStrips<8, 18>)) \
     X(8003F804, (gridStrips<4, 10>)) \
     X(8003F8B4, (gridStrips<2, 6>)) \

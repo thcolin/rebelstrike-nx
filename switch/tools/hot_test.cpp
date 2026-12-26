@@ -138,6 +138,8 @@ static u32 floats(u32 n) {
     return a;
 }
 
+static u32 matrix() { return floats(12); }
+
 // --- the memory in play ---------------------------------------------------------------------------------------------
 struct Image {
     std::vector<u8> bytes;
@@ -422,6 +424,43 @@ static void routines() {
     ROUTINE(8003FA74, strips, 2000, stripInput);
     ROUTINE(8003FB34, strips, 2000, stripInput);
     ROUTINE(8003FDD0, strips, 2000, stripInput);
+    ROUTINE(8003EBA8, "", 20000, [](Ctx& c) { c.r[3] = place(48), c.r[4] = matrix(), c.r[5] = matrix(); });
+    ROUTINE(8003E7A0, "", 20000, [](Ctx& c) { c.r[3] = place(12), c.r[4] = matrix(), c.r[5] = floats(3); });
+    ROUTINE(8003E710, "", 20000, [](Ctx& c) { c.r[3] = place(12), c.r[4] = matrix(), c.r[5] = matrix(), c.r[6] = floats(3); });
+    ROUTINE(8003F0E4, "", 20000, [](Ctx& c) {
+        c.r[3] = floats(3), c.r[4] = floats(20), c.f[1] = double(value());
+        if (!s_wild && rnd(4)) c.f[1] = 1e5;  // inside
+    });
+    ROUTINE(8003F08C, "", 20000, [](Ctx& c) {
+        c.r[3] = floats(3), c.r[4] = place(100), c.f[1] = rnd(2) ? double(value()) : double(unit()) * 1.0000001;
+        for (u32 i = 0; i < 25; i++) putF(c.r[4] + 4 * i, value());
+        if (!s_wild) {  // mostly inside
+            c.f[1] = -5.0, putF(c.r[3] + 8, -float(1 + rnd(1000))), putF(c.r[4] + 80, -float(rnd(1100)));
+            c.f[1] = -2000.0;
+        }
+    });
+    ROUTINE(8004136C, "", 20000, [](Ctx& c) {
+        c.r[3] = floats(17), c.r[4] = place(48);
+        if (rnd(2)) putF(c.r[3] + 64, 1.0f);
+    });
+    ROUTINE(8003EB74, "", 20000, [](Ctx& c) { c.r[3] = place(12), c.r[4] = floats(3), c.r[5] = floats(3); });
+    ROUTINE(8003E978, "", 20000, [](Ctx& c) {
+        c.r[3] = place(12), c.r[4] = place(12), c.r[5] = matrix(), c.r[6] = floats(3), c.r[7] = floats(3);
+    });
+    ROUTINE(8003E244, "", 20000, [](Ctx& c) { c.r[3] = place(16), c.r[4] = floats(4), c.r[5] = floats(4); });
+    ROUTINE(80038C48, "", 20000, [](Ctx& c) { c.r[3] = place(16), c.r[4] = floats(3), c.r[5] = floats(3); });
+    ROUTINE(80039038, "", 20000, [](Ctx& c) {
+        c.r[3] = place(48), c.r[4] = floats(3), c.r[5] = floats(3), c.r[6] = floats(3), c.r[7] = floats(4), c.r[8] = floats(3);
+    });
+    auto vector = [](Ctx& c) {
+        c.r[3] = floats(3), c.r[4] = floats(3);
+        if (s_wild && !rnd(4))
+            for (u32 i = 0; i < 3; i++) putF(c.r[3] + 4 * i, 0.0f), putF(c.r[4] + 4 * i, 0.0f);
+    };
+    ROUTINE(8003EDB8, "", 20000, vector);
+    ROUTINE(8003EE04, "", 20000, vector);
+    ROUTINE(8003EE74, "", 20000, vector);
+    ROUTINE(8003EEF8, "", 20000, vector);
     auto grid = [](Ctx& c) {
         if (rnd(4)) c.r[3] = rnd(1000), c.r[4] = rnd(40);
     };
