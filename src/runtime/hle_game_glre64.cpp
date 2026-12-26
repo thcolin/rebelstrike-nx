@@ -181,6 +181,34 @@ u32 lockedCacheStoreLimit(u32 mem, u32 bytes) {
     return kept;
 }
 
+// The per-frame loop 0x7F35DEF0 walks the map cells under the view: its iterator TileCellNext (0x7F35F294) steps a frustum
+// outline rasterised over the map and returns each cell's column and row in the words r3 and r4 point to. Nothing clamps
+// them to the map: with a wide view a row past it was read as a tile type, and the type record past its table followed as
+// a pointer ("guest read of unmapped address 3F800000" in versus Death Star Rampage). Cells outside the map are passed
+// over, as cells of no type (31) are. R2_NO_CELL_CLAMP=1: as before.
+static constexpr u32 kTileLoopRet = 0x7F35E2A0u;  // (the iterator's only call)
+void hle_TileCellNext(Ctx& c) {
+    static const bool off = envFlag("R2_NO_CELL_CLAMP");
+    const u32 map = c.r[21];  // the loop's map descriptor: +0x30 width, +0x34 height
+    const auto readable = [](u32 a) { return a - 0x80000000u < kMem1Size - 0x40u || (isVm(a) && vmMapped(a) && vmMapped(a + 0x3B)); };
+    if (off || c.lr != kTileLoopRet || !readable(map)) return orig_TileCellNext(c);
+    const s32 w = s32(rd32(map + 0x30)), h = s32(rd32(map + 0x34));
+    if (w <= 0 || h <= 0 || w > 0x1000 || h > 0x1000) return orig_TileCellNext(c);
+    const u32 lr = c.lr, colAt = c.r[3], rowAt = c.r[4];
+    u32 args[6];
+    for (int i = 0; i < 6; i++) args[i] = c.r[3 + i];
+    for (int n = 0;; n++) {
+        for (int i = 0; i < 6; i++) c.r[3 + i] = args[i];
+        c.lr = lr;
+        orig_TileCellNext(c);
+        if (c.r[3] == 0 || n > 0x10000) return;
+        const s32 col = s32(rd32(colAt)), row = s32(rd32(rowAt));
+        if (col >= 0 && col < w && row >= 0 && row < h) return;
+        static int logged = 0;
+        if (logged++ < 3) logf("wide", "map cell (%d, %d) outside the %dx%d map (%08X) passed over", col, row, w, h, map);
+    }
+}
+
 void hleFrame() {
     unlocksFrame();
     hangarFrame();

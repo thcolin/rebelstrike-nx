@@ -50,6 +50,10 @@ hle     HudElementDraw
 # engine glows) stay screen-position sprites (hle_game_glre64.cpp, gfx/gx_bridge.cpp: hud2D)
 hle     HudPanels
 
+# Wide view: the map cell loop's iterator passes over cells outside the map (hle_game_glre64.cpp). Not "abi": it
+# reads its caller's r21
+hle     TileCellNext
+
 # Language: R2_LANGUAGE picks the text and voices the USA disc carries (hle_game_glre64.cpp)
 hle     LanguageInit
 
