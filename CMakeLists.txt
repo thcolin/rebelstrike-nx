@@ -232,6 +232,10 @@ set(R2_RUNTIME_SOURCES
 if(R2_GAME STREQUAL "GSWE64")
     list(APPEND R2_RUNTIME_SOURCES src/runtime/hle_mtx.cpp src/runtime/hle_movie.cpp)
 endif()
+# The native leaf routines and the Vorbis decoder hook Rebel Strike's (config/GLRE64/hooks.txt).
+if(R2_GAME STREQUAL "GLRE64")
+    list(APPEND R2_RUNTIME_SOURCES src/runtime/hle_hot.cpp src/runtime/vorbis_native.cpp)
+endif()
 if(ANDROID)
     add_library(red_two SHARED ${R2_RUNTIME_SOURCES})
     set_target_properties(red_two PROPERTIES OUTPUT_NAME main)  # libmain.so, what SDLActivity loads

@@ -497,8 +497,8 @@ inline void wr32P(u8* M, u32 a, u32 v) {
 // thread's stack there - so these skip the arena test and, more to the point, the slow-path call: a function whose
 // only memory traffic is its own frame keeps no caller-saved values alive across a possible call, so it needs no
 // callee-saved spills for them. The mask keeps any address inside the arena (plus slack), so a stack pointer that
-// is not in MEM1 reads wrong bytes instead of host memory; threads.cpp's safepoint logs it once if it ever
-// happens. -DR2_STACK_CHECKED (or r2recomp's R2RECOMP_STACKFAST=0) gives the tested forms back.
+// is not in MEM1 reads wrong bytes instead of host memory (the flat VM build has no mask); threads.cpp's safepoint
+// logs it once if it ever happens. -DR2_STACK_CHECKED (or r2recomp's R2RECOMP_STACKFAST=0) gives the tested forms back.
 #if defined(__SWITCH__) && !defined(R2_STACK_CHECKED)
 #if defined(RL_NX_FASTMEM)
 inline u8* stackPtr(u8* M, u32 a) { return M + a; }  // RL-NX (Stage 11): M is the window (see memBase)

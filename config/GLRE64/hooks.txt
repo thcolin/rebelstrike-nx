@@ -120,9 +120,6 @@ abi     7F63C928
 hle     7F637410
 abi     7F637410
 
-# Music, voices and movie sound: the Vorbis decoder's two heavy functions, native with the same bits
-# (vorbis_native.cpp). The translated ones run with R2_STREAM_NATIVE=0 (hle_game_glre64.cpp)
-
 # Music, voices and movie sound: the Vorbis decoder's two heavy functions, native with the same bits, and its
 # headers' result kept from one stream to the next (vorbis_native.cpp). The translated ones run with
 # R2_STREAM_NATIVE=0 (hle_game_glre64.cpp)
