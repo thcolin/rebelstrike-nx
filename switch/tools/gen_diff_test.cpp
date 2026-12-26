@@ -9,6 +9,11 @@
 // order and values of the IO and gather pipe writes, and the sequence of functions entered. The accessors are ctx.h's
 // Switch forms, compiled natively. Part of the VM pages start unmapped, and a page miss moves other pages (their old
 // frame is filled with garbage), as the game's pager does: a host pointer kept across a miss shows up here.
+//
+// An interrupt is pending at every loop back-edge, in both generations. GEN_DIFF_QUIET=1 leaves generation A without any
+// (as most of the time on the console) and B with them: B must not depend on where the interrupts fall. A generation
+// that spills at its safepoints does, in hand-written code that passes registers outside the EABI through a jump table
+// (the CPU emulator at 0x7F61A000): the spill makes the Ctx fresher than its call sites do.
 // This file is the runtime of each generation's library (-DGEN_DIFF_LIB) and the driver.
 #include <csetjmp>
 #include <cmath>
@@ -29,11 +34,16 @@ struct Env {
     jmp_buf out;
     u32 calls, polls, maxCalls, maxPolls;
     u64 io;                                       // hash of the IO writes and burst bytes, in order
-    u32* trace;                                   // the functions entered
+    struct Call {
+        u32 fn, r3, r4, r5;
+        double f1, f2;
+    }* trace;                                     // the functions entered; the arguments are a hint only (see main)
     u32 traceLen, traceCap;
     u32 seed;
     u32 spLow, spHigh;                            // the guest stack: a run whose r1 leaves it is over
     const char* why;
+    bool quiet;                                   // no interrupt; stop is raised by a timer
+    volatile u32* irq;
 };
 constexpr u32 kVmTest = 0x7E100000u, kVmTestPages = 64;  // the pages the pager moves
 
@@ -188,14 +198,16 @@ static void checkSp(const Ctx& c) {
     if (c.r[1] < E->spLow || c.r[1] > E->spHigh) quit("stack");
 }
 static Ctx* s_ctx;
+static u32 s_sda[2];
 Ctx& curCtx() { return *s_ctx; }
 
 // An interrupt is always pending. The handler runs on the same Ctx and puts it back whole (threads.cpp
 // deliverException); what it needs from the interrupted function is r1, r2 and r13.
 void safepoint(Ctx& c, u32) {
+    if (E->quiet) quit("timer");
     if (++E->polls > E->maxPolls) quit("polls");
     checkSp(c);
-    mix(u64(c.r[1]) << 32 ^ u64(c.r[2]) << 16 ^ c.r[13]);
+    if (c.r[2] != s_sda[0] || c.r[13] != s_sda[1]) mix(u64(c.r[2]) << 32 | c.r[13]);
     const Ctx saved = c;
     for (int i = 0; i < 32; i++) c.r[i] = 0xDEAD0000u + u32(i), c.f[i] = c.ps1[i] = -1234.5;
     memset(c.cr, 1, sizeof c.cr);
@@ -206,12 +218,12 @@ void safepoint(Ctx& c, u32) {
 void idleWait(Ctx& c, u32 pc) { safepoint(c, pc); }
 void mtmsr(Ctx& c, u32 v, u32 pc) {
     c.msr = v;
-    if (v & 0x8000) safepoint(c, pc);
+    if ((v & 0x8000) && g_irqPending) safepoint(c, pc);
 }
 void traceEnter(Ctx& c, u32 a) {
     if (++E->calls > E->maxCalls) quit("calls");
     checkSp(c);
-    if (E->traceLen < E->traceCap) E->trace[E->traceLen++] = a;
+    if (E->traceLen < E->traceCap) E->trace[E->traceLen++] = {a, c.r[3], c.r[4], c.r[5], c.f[1], c.f[2]};
 }
 static GuestFn find(const FuncEntry* t, u32 n, u32 a) {
     u32 lo = 0, hi = n;
@@ -263,6 +275,9 @@ extern "C" bool gd_run(Env* env, Ctx* c, GuestFn fn) {
     for (u32 i = 0; i < 1024; i++) s_spr[i] = hash(i);
     s_tb = 0;
     s_ctx = c;
+    s_sda[0] = c->r[2], s_sda[1] = c->r[13];
+    g_irqPending = !env->quiet;
+    env->irq = &g_irqPending;
     if (_setjmp(env->out)) return false;
     fn(*c);
     for (u8* p = s_pipe; p < g_gpCur; p++) mix(*p);
@@ -278,6 +293,7 @@ extern "C" const FuncEntry* gd_table(u32* n) {
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -388,9 +404,11 @@ int main(int argc, char** argv) {
         u8* const stack = ram + (kStackBase - kGuestRamBase);
         u8* lc = static_cast<u8*>(calloc(1, kLockedCacheLen + 64));
         static Env env;
+        const bool quiet = getenv("GEN_DIFF_QUIET") && atoi(getenv("GEN_DIFF_QUIET"));
+        if (quiet) signal(SIGALRM, [](int) { if (env.quiet && env.irq) *env.irq = 1; });
         env.ram = ram, env.lc = lc;
         for (auto& f : env.frames) f = static_cast<u8*>(mmap(nullptr, kVm, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0));
-        std::vector<u32> tr[2] = {std::vector<u32>(1 << 16), std::vector<u32>(1 << 16)};
+        std::vector<Env::Call> tr[2] = {std::vector<Env::Call>(1 << 13), std::vector<Env::Call>(1 << 13)};
         memcpy(ram, pMain, kMain);
         memcpy(env.frames[0], pVm, kVm);
         std::vector<u8> aMain(kMain), aVm(kVm), aStack(kStack), aLc(kLockedCacheLen), pLc(kLockedCacheLen);
@@ -431,7 +449,16 @@ int main(int argc, char** argv) {
                     env.trace = tr[e].data(), env.traceLen = 0, env.traceCap = u32(tr[e].size());
                     env.seed = addr + run, env.spLow = kStackBase + 0x10000, env.spHigh = kTop, env.why = "";
                     end[e] = start;
+                    env.quiet = quiet && e == 0;
+                    if (env.quiet) {
+                        const itimerval t{{0, 20000}, {0, 20000}};
+                        setitimer(ITIMER_REAL, &t, nullptr);
+                    }
                     ret[e] = g[e].run(&env, &end[e], g[e].table[fi].fn);
+                    if (env.quiet) {
+                        const itimerval t{};
+                        setitimer(ITIMER_REAL, &t, nullptr);
+                    }
                     io[e] = env.io, calls[e] = env.calls, polls[e] = env.polls, n[e] = env.traceLen, why[e] = env.why;
                     for (u32 p = 0; p < 8192; p++)
                         if (env.home[p]) memcpy(env.frames[0] + p * 4096, env.frames[1] + p * 4096, 4096);
@@ -459,13 +486,24 @@ int main(int argc, char** argv) {
                     mmap(stack + kStack, kMain - kStack + 65536, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
                 }
                 char b[160];
+                if (quiet && !(ret[0] && ret[1])) {  // the two were not stopped at the same place
+                    cut++, ok++;
+                    continue;
+                }
                 if (ret[0] != ret[1] || strcmp(why[0], why[1])) snprintf(b, sizeof b, " returned %d/%d (%s/%s)", ret[0], ret[1], why[0], why[1]), diff += b;
                 if (calls[0] != calls[1]) snprintf(b, sizeof b, " calls %u/%u", calls[0], calls[1]), diff += b;
-                if (polls[0] != polls[1]) snprintf(b, sizeof b, " polls %u/%u", polls[0], polls[1]), diff += b;
+                if (polls[0] != polls[1] && !quiet) snprintf(b, sizeof b, " polls %u/%u", polls[0], polls[1]), diff += b;
                 if (io[0] != io[1]) diff += " io";
                 for (u32 i = 0; i < std::min(n[0], n[1]); i++)
-                    if (tr[0][i] != tr[1][i]) {
-                        snprintf(b, sizeof b, " call #%u %08X/%08X after %08X", i, tr[0][i], tr[1][i], i ? tr[0][i - 1] : 0), diff += b;
+                    if (tr[0][i].fn != tr[1][i].fn) {
+                        snprintf(b, sizeof b, " call #%u %08X/%08X after %08X", i, tr[0][i].fn, tr[1][i].fn, i ? tr[0][i - 1].fn : 0), diff += b;
+                        break;
+                    }
+                // where to look first: the first call entered with other argument registers in the Ctx (which may be only
+                // an argument its caller did not store because the callee does not read it)
+                for (u32 i = 0; !diff.empty() && i < std::min(n[0], n[1]); i++)
+                    if (const Env::Call &x = tr[0][i], &y = tr[1][i]; memcmp(&x, &y, sizeof x)) {
+                        snprintf(b, sizeof b, " [args #%u %08X r3 %X/%X r4 %X/%X r5 %X/%X f1 %g/%g f2 %g/%g]", i, x.fn, x.r3, y.r3, x.r4, y.r4, x.r5, y.r5, x.f1, y.f1, x.f2, y.f2), diff += b;
                         break;
                     }
                 if (ret[0] && ret[1]) {
@@ -481,7 +519,7 @@ int main(int argc, char** argv) {
                         if (end[0].cr[i] != end[1].cr[i]) snprintf(b, sizeof b, " cr%u=%X/%X", i, end[0].cr[i], end[1].cr[i]), diff += b;
                 } else cut++;
                 if (diff.empty()) ok++;
-                else if (bad++ < 40) printf("%08X run %u (%u calls, %s):%s\n", addr, run, calls[0], ret[0] ? "returned" : why[0], diff.c_str()), fflush(stdout);
+                else if (bad++ < 200) printf("%08X run %u (%u calls, %s):%s\n", addr, run, calls[0], ret[0] ? "returned" : why[0], diff.c_str()), fflush(stdout);
             }
         }
         printf("worker %u: %llu same, %llu different, %llu cut short\n", w, ok, bad, cut);

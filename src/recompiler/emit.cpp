@@ -264,6 +264,26 @@ void scanSlots(const std::string& b, std::set<Slot>* touched, std::set<Slot>* wr
 }
 // RL-NX (9.55): the generated code passes the function's guest RAM base M to every memory accessor
 // (ctx.h's rd32(M, a) etc.), so it is read once per function instead of after every guest store.
+// Red Three: a safepoint keeps the function's locals. deliverException (threads.cpp) copies the Ctx whole before the
+// handler and puts it back whole after it, on the same fiber, and nothing else a safepoint does writes a guest
+// register: what the function reloaded there was what it had just stored. The handler itself needs r1 (written through),
+// r2 and r13, so a function that writes r2 or r13 (the OS's start-up code) keeps the spill and the reload. Without the
+// reload a loop's invariants stay invariant for Clang: with it every register of the loop was assigned again on the
+// back-edge's cold path, so no address, bound or counter could be hoisted or strength-reduced. idleWait and mtmsr are
+// a safepoint under a condition. R2RECOMP_POLLPURE=0 spills and reloads as before.
+bool g_pollPure = true;
+bool g_fnSda = false;  // the function being emitted writes r2 or r13
+bool pollPure() { return g_pollPure && !g_fnSda; }
+bool writesSda(const Image& img, const Function& f) {
+    for (const u32 pc : f.insns) {
+        const u32 w = img.word(pc), op = w >> 26, d = rD(w), a = rA(w);
+        auto sda = [](u32 r) { return r == 2 || r == 13; };
+        const bool toD = op == 7 || op == 8 || (op >= 12 && op <= 15) || (op >= 32 && op <= 35) || (op >= 40 && op <= 43) || op == 31;
+        const bool toA = (op >= 20 && op <= 29) || op == 31 || (op >= 32 && op <= 57 && (op & 1)) || op == 57 || op == 61 || op == 4;
+        if ((toD && sda(d)) || (toA && sda(a)) || (op == 46 && d <= 13)) return true;
+    }
+    return false;
+}
 // RL-NX (Stage 3): an access whose address is the stack pointer (r1 or r1 + d) takes the stack form (rd32S...,
 // ctx.h): no arena test and no slow-path call. R2RECOMP_STACKFAST=0 keeps the tested forms.
 bool g_stackFast = true;
@@ -695,13 +715,15 @@ bool Emitter::insn(const Function& f, u32 pc, u32 w, std::string& o, bool& usesJ
         const bool intra = f.labels.count(t) && std::binary_search(f.insns.begin(), f.insns.end(), t);
         std::string body;
         if (intra && t <= pc && cfg_.idleLoops.count(t))
-            body = callStmt(fmt("idleWait(c, %s);", hex(t).c_str())) + fmt(" goto L_%08X;", t);
+            body = (pollPure() ? fmt("idleWait(c, %s);", hex(t).c_str()) : callStmt(fmt("idleWait(c, %s);", hex(t).c_str()))) +  // Red Three
+                   fmt(" goto L_%08X;", t);
         else if (intra) {
             // RL-NX: back edge of a loop. The interrupt branch spills the register locals only when an
             // interrupt is really pending, so a hot iteration pays two instructions, not a full spill.
             // RL-NX (9.55): the spill is the whole written set and the reload the whole touched set (markers).
             const bool poll = t <= pc && !cfg_.noPollLoops.count(t);
-            if (poll && g_locals) body = fmt("if (g_irqPending) { %s } goto L_%08X;",
+            if (poll && g_locals && pollPure()) body = fmt("if (g_irqPending) [[unlikely]] safepoint(c, %s); goto L_%08X;", hex(t).c_str(), t);  // Red Three
+            else if (poll && g_locals) body = fmt("if (g_irqPending) { %s } goto L_%08X;",
                                              callStmt(fmt("safepoint(c, %s);", hex(t).c_str())).c_str(), t);
             else body = (poll ? fmt("poll(c, %s); ", hex(t).c_str()) : std::string()) + fmt("goto L_%08X;", t);
         }
@@ -1799,6 +1821,7 @@ void solveReads() {
 
 void Emitter::function(const Function& f, std::string& o, const std::string& name) const {
     typeFprs(img_, f);  // RL-NX (9.58): float FPRs, prologue saves, epilogue restores
+    g_fnSda = writesSda(img_, f);  // Red Three: see g_pollPure
     // RL-NX (Stage 4): does this function write the gather pipe? (Stage 12: g_pipeFns, see pipeFns)
     g_fnPipe = g_pipeFast && g_pipeFns.count(f.entry);
     // RL-NX (Stage 11): FASTMEM - does this function build an IO, uncached or EFB address (addis rD, 0, imm)?
@@ -2099,6 +2122,9 @@ bool Emitter::canClobber(const std::string& s) {
     std::string t = s;
     for (const char* p : kPure)
         for (size_t k = t.find(p); k != std::string::npos; k = t.find(p, k)) t.replace(k, std::strlen(p), "pure_(x");
+    if (pollPure())  // Red Three
+        for (const char* p : {"safepoint(c", "idleWait(c", "mtmsr(c"})
+            for (size_t k = t.find(p); k != std::string::npos; k = t.find(p, k)) t.replace(k, std::strlen(p), "pure_(x");
     return t.find("(c,") != std::string::npos || t.find("(c)") != std::string::npos;
 }
 
@@ -2143,6 +2169,8 @@ bool Emitter::write(const std::string& outDir, int files) {
         g_stackFast = !(sf && *sf == '0');
         const char* sa = getenv("R2RECOMP_STACKALL");  // Red Three
         g_stackAll = !(sa && *sa == '0');
+        const char* pl = getenv("R2RECOMP_POLLPURE");
+        g_pollPure = g_locals && !(pl && *pl == '0');
         const char* vs = getenv("R2RECOMP_VMSITES");  // RL-NX (Stage 9)
         g_vmInline = !(vs && *vs == '0');
         const char* vf = getenv("R2RECOMP_VMFNS");  // RL-NX (audit 2026-11-27)
