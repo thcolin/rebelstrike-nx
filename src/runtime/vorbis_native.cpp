@@ -1,6 +1,6 @@
-// Native forms of the two heavy functions of Rebel Strike's Vorbis decoder (vorbis_native.h). They read the game's
-// codebooks, floors, residues and MDCT tables in place, so nothing is kept outside guest memory (save states, two
-// streams, a stop in the middle of one: nothing to track). Every float operation is the guest's, in its order:
+// Native forms of the heavy functions of Rebel Strike's Vorbis decoder (vorbis_native.h). They read the game's
+// codebooks, floors, residues and MDCT tables in place, so no stream's state is kept outside guest memory (save states,
+// two streams, a stop in the middle of one: nothing to track). Every float operation is the guest's, in its order:
 // switch/tools/vorbis_test.py decodes the disc's streams with both and compares every bit.
 // The layouts are libvorbis 1.0's (codec_internal.h, codebook.h, mdct.h), 4 bytes a field, offsets read in the
 // functions named beside them.
@@ -588,11 +588,77 @@ bool vorbisBlockin(Ctx& c) {
     return true;
 }
 
+// Parsing the headers (codebooks to trees, the MDCT and floor tables) took 7 to 9 ms of the frame a stream starts in.
+// It clears the decoder's heap first and writes nothing else than that heap and the decoder, so its result depends on
+// the headers and on the addresses. The words that hold an address are the ones that move with the decoder or its heap
+// between two results at different places.
+void vorbisHeaders(Ctx& c, GuestFn guest) {
+    constexpr u32 kDecoder = 0xF8, kOwn = 16;  // the first four words (malloc, free, heap, its size) are the caller's
+    struct Result {
+        std::vector<u8> headers, image;  // image: the decoder, then its heap
+        u32 blockHeap, read;             // read: how far the packet reader went
+        u32 at[2];                       // decoder and heap
+        bool movable = false;
+        std::vector<u32> pointers[2];    // offsets in image of the addresses in the decoder, in the heap
+    };
+    static Result kept[6];
+    static size_t next = 0;
+
+    const u32 dec = c.r[3], data = c.r[4], size = c.r[5], blockHeap = c.r[6];
+    if (!isMem1(dec) || !isMem1(data) || size > 0x4000) return guest(c);
+    const u32 at[2] = {dec, word(dec + 8)}, heapSize = word(dec + 12) + 4;  // (a last word ends the heap: 0x7F609780)
+    if (!isMem1(at[1]) || heapSize > 0x80000 || !isMem1(at[1] + heapSize)) return guest(c);
+    const auto place = [&](u32 off) { return off < kDecoder ? memPtr(at[0] + off) : memPtr(at[1] + off - kDecoder); };
+
+    const std::vector<u8> headers(memPtr(data), memPtr(data) + size);
+    const auto find = [&]() -> Result* {
+        for (Result& k : kept)
+            if (k.blockHeap == blockHeap && k.image.size() == kDecoder + heapSize && k.headers == headers) return &k;
+        return nullptr;
+    };
+    Result* r = find();
+    const bool same = r && r->at[0] == at[0] && r->at[1] == at[1];
+    if (r && (same || r->movable)) {
+        memcpy(place(kOwn), &r->image[kOwn], kDecoder - kOwn);
+        memcpy(place(kDecoder), &r->image[kDecoder], heapSize);
+        for (u32 i = 0; i < 2 && !same; i++)
+            for (const u32 off : r->pointers[i]) st32(place(off), be32(&r->image[off]) + at[i] - r->at[i]);
+        st32(place(0x1C), data + r->read);
+        c.r[3] = 1;
+        return;
+    }
+
+    guest(c);  // takes interrupts: another stream's headers may come in between
+    if (c.r[3] != 1) return;
+    r = find();
+    std::vector<u8> image(kDecoder + heapSize);
+    memcpy(&image[kOwn], place(kOwn), kDecoder - kOwn);
+    memcpy(&image[kDecoder], place(kDecoder), heapSize);
+    const u32 read = be32(&image[0x1C]) - data;
+    st32(&image[0x1C], 0);
+    if (!r) {
+        kept[next++ % std::size(kept)] = {headers, std::move(image), blockHeap, read, {at[0], at[1]}};
+        return;
+    }
+    if (r->at[0] == at[0] || r->at[1] == at[1]) return;  // tells nothing of the one that stayed
+    std::vector<u32> pointers[2];
+    for (u32 off = kOwn; off < image.size(); off += 4) {
+        const u32 was = be32(&r->image[off]), is = be32(&image[off]);
+        if (was == is) continue;
+        const u32 i = was - r->at[0] < kDecoder ? 0 : 1;
+        if (was - r->at[i] > (i ? heapSize : kDecoder) || is - was != at[i] - r->at[i]) return;  // not an address
+        pointers[i].push_back(off);
+    }
+    for (u32 i = 0; i < 2; i++) r->pointers[i] = std::move(pointers[i]);
+    r->movable = true;
+}
+
 }  // namespace rt
 
 #else   // the native forms are NEON; elsewhere the guest's code decodes
 namespace rt {
 bool vorbisInverse(Ctx&) { return false; }
 bool vorbisBlockin(Ctx&) { return false; }
+void vorbisHeaders(Ctx& c, GuestFn guest) { guest(c); }
 }  // namespace rt
 #endif

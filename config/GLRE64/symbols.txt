@@ -57,5 +57,6 @@
 # Streamed audio: a C++ libvorbis 1.0 in the VM text, 0x7F605000-0x7F616200 (the .vsp, .vdy and .vid files are
 # Factor 5's containers around Vorbis packets). An object of 0xF8 bytes with its own heap: create 0x7F60513C (malloc, free,
 # heap size), headers 0x7F6051DC, decode 0x7F6052AC (object, data, size, channel mask, output, user), destroy 0x7F605240.
+7f6092e0 VorbisHeaders           # (object, data, size, vorbis_block's heap): the headers into the object's heap, cleared first; 1 when done
 7f610ec0 VorbisInverse           # mapping0_inverse(object, vorbis_block, mapping): floors, residue, coupling, MDCT, window
 7f60b080 VorbisBlockin           # vorbis_synthesis_blockin(vorbis_dsp_state, vorbis_block): overlap-add, to s16

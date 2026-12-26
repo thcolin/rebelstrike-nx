@@ -22,7 +22,7 @@ from extract_resource_code import disc_files, open_disc  # noqa: E402
 from ppcdis import Dol  # noqa: E402
 
 ENTRIES = ["f_7F60513C", "f_7F6051DC", "f_7F6052AC", "f_7F6144A8"]  # create, headers, decode; floor1's qsort comparison
-HOOKS = {"f_7F610EC0": "VorbisInverse", "f_7F60B080": "VorbisBlockin"}
+HOOKS = {"f_7F610EC0": "VorbisInverse", "f_7F60B080": "VorbisBlockin", "f_7F6092E0": "VorbisHeaders"}
 
 
 def u32(d, p):
@@ -67,8 +67,10 @@ def image(disc, tmp):
 
 
 def record(h, vaud, d, p):
-    """One stream: the headers in h after its VAUD, then what 0x8000C8D0 hands the decoder of each FRAM from d[p] on."""
-    head = h[vaud + 36:vaud + 36 + 0x1000]
+    """One stream: the headers in h, from its VAUD to the end of the HEAD around it, as 0x8000C40C hands them over, then
+    each FRAM from d[p] on as 0x8000C8D0 does."""
+    top = h.rindex(b"HEAD", 0, vaud)
+    head = h[vaud + 36:top + u32(h, top + 4)]
     out = [struct.pack(">II", len(head), u32(h, vaud + 16)), head]
     while d[p:p + 4] == b"FRAM":
         end, q = p + u32(d, p + 4), p + 32

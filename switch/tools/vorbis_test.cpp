@@ -61,6 +61,14 @@ void psqStoreQv(Ctx&, u32 a, bool w, u32 gqr, double p0, double p1) {
 }
 
 static bool s_native;
+static u32 s_headerRuns;
+void hle_VorbisHeaders(Ctx& c) {
+    if (!s_native) return orig_VorbisHeaders(c);
+    vorbisHeaders(c, [](Ctx& g) {
+        s_headerRuns++;
+        orig_VorbisHeaders(g);
+    });
+}
 void hle_VorbisInverse(Ctx& c) {
     if (!s_native) orig_VorbisInverse(c);
     else if (!vorbisInverse(c)) fatal("vorbisInverse declined");
@@ -71,14 +79,14 @@ void hle_VorbisBlockin(Ctx& c) {
 }
 
 constexpr u32 kMalloc = 0x90000000u, kFree = 0x90000004u, kOutput = 0x90000008u;  // guest callbacks, served below
-constexpr u32 kStack = 0x81700000u, kInput = 0x81000000u, kHeap = 0x80800000u;
-static u32 s_heap;
+constexpr u32 kStack = 0x81700000u, kInput = 0x81000000u, kHeap = 0x80800000u, kHeapRoom = 0x100000u;
+static u32 s_heap, s_gap;
 static std::vector<u8> s_pcm;
 
 void dispatch(Ctx& c, u32 addr) {
     if (addr == kMalloc) {
         const u32 p = s_heap;
-        s_heap = (s_heap + c.r[3] + 31) & ~31u;
+        s_heap = (s_heap + s_gap + c.r[3] + 31) & ~31u;
         c.r[3] = p;
     } else if (addr == kOutput) {  // (count, s16** channels, samples, user)
         const u32 n = c.r[5] < 0x4000 ? c.r[5] : 0;  // (negative past a damaged end marker)
@@ -166,20 +174,27 @@ int main(int argc, char** argv) {
         }
     u64 chunks = 0, samples = 0, seed = 1;
     const auto random = [&] { return u32((seed = seed * 6364136223846793005ull + 1442695040888963407ull) >> 33); };
-    u32 count = 0;
+    u32 count = 0, base = kHeap;
     // a stream: the size of its headers, vorbis_block's heap, the headers; its chunks (size, bytes); a zero
     for (size_t p = 0; p < streams.size(); count++) {
         const u32 headSize = ld32be(&streams[p]), blockHeap = ld32be(&streams[p + 4]);
+        // the decoder and its heap at the same place as the last stream's, or elsewhere
+        if (random() % 2) base = kHeap + (random() % 1024) * 32, s_gap = (random() % 1024) * 32;
         for (World& w : worlds) {
             s_native = &w == &worlds[1];
             w.enter();
-            s_heap = kHeap;
-            memset(memPtr(kHeap), 0, 0x40000);
+            s_heap = base;
+            for (u32 i = 0; i < kHeapRoom; i += 4) wr32(kHeap + i, i * 2654435761u + count);  // what the game's heap left there
             memcpy(memPtr(kInput), &streams[p + 8], headSize);
             w.c = Ctx{};
             w.c.r[2] = 0x800B88A0u, w.c.r[13] = 0x800A88A0u;  // the small data areas (0x80003108)
             w.decoder = w.call(f_7F60513C, kMalloc, kFree, 0x25800);
             if (w.call(f_7F6051DC, w.decoder, kInput, headSize, blockHeap) != 1) fatal("stream %u: headers refused", count);
+        }
+        const u32 dec = worlds[0].decoder, heap = kHeap - kGuestRamBase;
+        if (dec != worlds[1].decoder || memcmp(&worlds[0].ram[heap], &worlds[1].ram[heap], kHeapRoom)) {
+            printf("stream %u: the headers leave different states\n", count);
+            return 1;
         }
         p += 8 + headSize;
         while (const u32 size = ld32be(&streams[p])) {
@@ -218,6 +233,7 @@ int main(int argc, char** argv) {
     }
     printf("%u streams, %llu chunks, %llu samples%s: identical\n", count, (unsigned long long)chunks, (unsigned long long)samples,
            damage ? ", damaged" : "");
+    printf("headers: %u streams, parsed %u times\n", count, s_headerRuns);
     printf("host time: recompiled %.3f s, native %.3f s, %.1f times\n", worlds[0].seconds, worlds[1].seconds,
            worlds[0].seconds / worlds[1].seconds);
     return 0;

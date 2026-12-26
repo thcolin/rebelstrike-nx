@@ -63,6 +63,10 @@ void hle_VorbisInverse(Ctx& c) {
 void hle_VorbisBlockin(Ctx& c) {
     if (!streamNative() || !vorbisBlockin(c)) orig_VorbisBlockin(c);
 }
+void hle_VorbisHeaders(Ctx& c) {
+    if (streamNative()) vorbisHeaders(c, orig_VorbisHeaders);
+    else orig_VorbisHeaders(c);
+}
 
 // Hold B to skip a cutscene. Rebel Strike lets Start skip only some cutscenes (the launch
 // scenes before Destrillion and Dubrillion play to the end), so holding B for a second in a
