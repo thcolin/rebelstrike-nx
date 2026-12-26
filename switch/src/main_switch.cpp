@@ -173,6 +173,7 @@ int main(int argc, char** argv) {
     rt::eventsInit();
     if (!rt::memInit()) rt::fatal("could not reserve the guest address space");
     rt::tableInit();
+    rt::hleInit();  // the game's hooks on callbacks: a stream read that ends before its loader counted it (a freeze on loading)
 
     const std::string disc = rt::findDiscSwitch();
     if (disc.empty()) {
