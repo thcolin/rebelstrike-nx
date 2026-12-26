@@ -8,10 +8,13 @@
 // descriptor sets and the query block. The rings and fences are the render worker's; the image heap,
 // the blocks and the code block are thread-safe (Aurora creates textures on its FIFO thread).
 #include "dk.h"
+#include "image_chunk.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <malloc.h>  // memalign
 #include <atomic>
 #include <mutex>
 #include <utility>
@@ -136,8 +139,28 @@ struct Chunk {
 std::mutex g_heapMutex;
 std::vector<Chunk> g_chunks;
 
-// Adds an image heap chunk (64 MiB, or bigger for one oversized image), reusing an empty table slot.
-void add_chunk(uint32_t size) {
+std::atomic<bool> g_lowImageMemory{false};  // image_chunk.h; Aurora then empties its texture cache (rlnxTakeLowImageMemory)
+
+bool heap_fits(size_t bytes, size_t keep) {
+    void* const block = memalign(DK_MEMBLOCK_ALIGNMENT, bytes);
+    void* const rest = keep != 0 && block ? malloc(keep) : nullptr;
+    asm volatile("" : : "r"(rest), "r"(block));  // a compiler may drop an unused malloc and call it a success
+    const bool ok = block && (keep == 0 || rest);
+    free(rest);
+    free(block);
+    return ok;
+}
+
+// Adds an image heap chunk (32 MiB, or bigger for one oversized image), reusing an empty table slot.
+void add_chunk(uint32_t size, uint32_t need) {
+    bool low = false;
+    const uint32_t whole = size;
+    size = image_chunk_size(size, need, low, heap_fits);
+    if (low) {
+        g_lowImageMemory.store(true, std::memory_order_relaxed);
+        dklog("image heap: no room for a chunk of %u KiB with %zu MiB to spare, taking %u KiB", whole >> 10, kHeapKeep >> 20,
+              size >> 10);
+    }
     // ImageAlloc retains the chunk index until its GPU retirement fence.
     // Reuse holes; never erase/move entries while any allocation can refer to
     // them. A hole is created only after every range is fence-retired.
@@ -254,7 +277,7 @@ void memory_init() {
     g_descriptors = make_block(align_up((kImageDescriptors + kSamplerDescriptors) * 32, DK_MEMBLOCK_ALIGNMENT),
                                DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, what);
     std::lock_guard<std::mutex> lock(g_heapMutex);
-    add_chunk(kImageChunkSize);  // the first image heap chunk now: its size shows in the set-up cost
+    add_chunk(kImageChunkSize, kImageChunkSize);  // the first image heap chunk now: its size shows in the set-up cost
 }
 
 // (dk.h) Waits for the slot's previous frame, frees the memory retired in it, and resets the slot's stream
@@ -441,9 +464,15 @@ ImageAlloc image_alloc(uint32_t size, uint32_t alignment) {
                 return {c.block, at, size, int(ci)};
             }
         }
-        add_chunk(std::max(kImageChunkSize, align_up(size + alignment, DK_MEMBLOCK_ALIGNMENT)));
+        const uint32_t need = align_up(size + alignment, DK_MEMBLOCK_ALIGNMENT);
+        add_chunk(std::max(kImageChunkSize, need), need);
     }
     fatal("image heap: cannot place %u bytes", size);
+}
+
+// FIFO thread, once a frame: 1 if a whole chunk did not fit since the last call.
+extern "C" int rlnxTakeLowImageMemory(void) {
+    return g_lowImageMemory.load(std::memory_order_relaxed) && g_lowImageMemory.exchange(false, std::memory_order_relaxed);
 }
 
 // Render worker: frees image memory once the current frame's slot comes round again (its GPU work done).

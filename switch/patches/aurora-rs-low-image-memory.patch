@@ -1,0 +1,29 @@
+diff --git a/lib/gx/texture.cpp b/lib/gx/texture.cpp
+index 299e8c8..3f46f4e 100644
+--- a/lib/gx/texture.cpp
++++ b/lib/gx/texture.cpp
+@@ -22,6 +22,10 @@
+ #include <optional>
+ #include <utility>
+ 
++#ifdef AURORA_GFX_DEKO3D
++extern "C" int rlnxTakeLowImageMemory(void); // switch/deko/memory.cpp
++#endif
++
+ namespace aurora::gx {
+ namespace {
+ constexpr Module Log{"aurora::gx::texture"};
+@@ -754,6 +758,13 @@ void end_frame() noexcept {
+   sweep_object_caches();
+   s_copyCache.end_frame();
+   s_contentCache.end_frame();
++#ifdef AURORA_GFX_DEKO3D
++  // the heap had no room for a whole image block; textures in use stay alive through their handles
++  if (rlnxTakeLowImageMemory() != 0) {
++    Log.warn("image memory is short: dropping {} MiB of cached textures", s_contentCache.cached_bytes() >> 20);
++    s_contentCache.clear();
++  }
++#endif
+   update_cache_stats();
+ }
+ 
