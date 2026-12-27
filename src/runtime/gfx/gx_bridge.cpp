@@ -77,6 +77,7 @@ extern "C" __declspec(dllimport) int __stdcall ShowWindow(void*, int);
 #include "../hotkeys.h"
 #include "../mods.h"
 #include "tex_dump.h"
+#include "array_sizes.h"
 #include "../runtime.h"
 #include "../savestate.h"
 #include "../settings.h"
@@ -179,7 +180,11 @@ struct Array {
     u32 base = 0;       // physical
     u32 stride = 0;
     u32 sentSize = 0;   // size Aurora has; 0 = not sent since the base changed
+    u32 oldSize = 0;    // R2_ARRAY_CHECK: what it would have with R2_FIFO_FAST's sizes off,
+    u64 tail = 0;       // and the hash of what was sent beyond it,
+    u32 tailEpoch = 0;  // at this s_vtxEpoch
 };
+u32 s_vtxEpoch = 0;     // vertex cache invalidations: Aurora sends the arrays again after each
 Array s_arrays[16];
 
 struct TexMap {
@@ -1249,24 +1254,68 @@ void endFrame() {
 // ---------------------------------------------------------------------------------------
 u64 s_arraySends = 0, s_arrayBytes = 0;  // statistics (stats())
 
+// R2_FIFO_FAST: which of the FIFO thread's shorter paths are on, all by default, 0 for none. Bit 0: the array sizes below;
+// the others are Aurora's (lib/fifo_fast.hpp, patches/aurora).
+bool fastArraySizes() {
+    static const bool on = [] {
+        const char* v = getenv("R2_FIFO_FAST");
+        return !v || !*v || (strtoul(v, nullptr, 0) & 1);
+    }();
+    return on;
+}
+bool arrayCheck() {
+    static const bool on = fastArraySizes() && envFlag("R2_ARRAY_CHECK");
+    return on;
+}
+
+u32 doubledSize(u32 sent, u32 need) {
+    u32 size = sent ? sent : 256;
+    while (size < need) size *= 2;
+    return size;
+}
+
+// R2_ARRAY_CHECK=1: an array sent whole at its first draw holds vertices of later draws. Counts those whose bytes changed
+// between the two without the game invalidating the vertex cache: they would show old vertices.
+void checkArray(Array& a, u32 need) {
+    static u64 later = 0, changed = 0;
+    const u32 old = doubledSize(a.oldSize, need);
+    if (old <= a.oldSize) return;
+    const u8* host = physPtr(a.base, a.sentSize);
+    if (!host) return;
+    if (a.oldSize && a.oldSize < a.sentSize && a.tailEpoch == s_vtxEpoch) {
+        later++;
+        if (XXH3_64bits(host + a.oldSize, a.sentSize - a.oldSize) != a.tail) changed++;
+        if (later % 100000 == 0)
+            logf("gfx", "array check: %llu draws use vertices sent with an earlier one, %llu of them changed since",
+                 (unsigned long long)later, (unsigned long long)changed);
+    }
+    a.oldSize = old;
+    a.tailEpoch = s_vtxEpoch;
+    a.tail = old < a.sentSize ? XXH3_64bits(host + old, a.sentSize - old) : 0;
+}
+
 void sendArray(u32 n, u32 need) {
     Array& a = s_arrays[n];
     if (!a.base) return;
-    if (a.sentSize && need <= a.sentSize) return;
-    u32 size = a.sentSize ? a.sentSize : 256;
-    while (size < need) size *= 2;
-    const u32 maxSize = kMem1Mapped - (a.base & 0x01FFFFFF);
-    if (size > maxSize) size = maxSize;
-    u8* host = physPtr(a.base, size);
-    if (!host) return;
-    aur(u16(GX_AURORA_LOAD_ARRAYBASE | n));
-    fifo::write_u64(reinterpret_cast<u64>(host));
-    fifo::write_u32(size);
-    fifo::write_u8(0);  // big-endian data
-    a.sentSize = size;
-    s_arraySends++;
-    s_arrayBytes += size;
-    rl_pm.arrayBytes += size;  // RL-NX: PERF LOG
+    if (!a.sentSize || need > a.sentSize) {
+        static ArraySizes sizes;
+        u32 size = fastArraySizes() ? sizes.next(a.base, a.sentSize, need, u32(s_frames)) : doubledSize(a.sentSize, need);
+        const u32 maxSize = kMem1Mapped - (a.base & 0x01FFFFFF);
+        if (size > maxSize) size = maxSize;
+        u8* host = physPtr(a.base, size);
+        if (!host && fastArraySizes()) host = physPtr(a.base, size = need);  // the room asked for ends past the memory
+        if (!host) return;
+        aur(u16(GX_AURORA_LOAD_ARRAYBASE | n));
+        fifo::write_u64(reinterpret_cast<u64>(host));
+        fifo::write_u32(size);
+        fifo::write_u8(0);  // big-endian data
+        a.sentSize = size;
+        a.oldSize = 0;
+        s_arraySends++;
+        s_arrayBytes += size;
+        rl_pm.arrayBytes += size;  // RL-NX: PERF LOG
+    }
+    if (arrayCheck()) checkArray(a, need);
 }
 
 u32 compSize(u32 fmt) { return fmt <= 1 ? 1 : fmt <= 3 ? 2 : fmt == 4 ? 4 : 0; }
@@ -1309,7 +1358,7 @@ void prepareArrays(const u8* p) {
     for (u32 r = 0; r < nrefs; r++) {
         const Array& a = s_arrays[refs[r].array];
         const u32 stride = a.stride ? a.stride : 16;
-        if (a.sentSize && a.sentSize >= (refs[r].bytes == 1 ? 256u : 65536u) * stride + 16) continue;
+        if (a.sentSize && a.sentSize >= (refs[r].bytes == 1 ? 256u : 65536u) * stride + 16 && !arrayCheck()) continue;
         refs[n++] = refs[r];
     }
     nrefs = n;
@@ -4994,6 +5043,9 @@ void onCommand(const u8* p, u32 len) {
     }
     case 0x40:  // CALL_DL: inlined by the CP model
         return;
+    case 0x48:
+        s_vtxEpoch++;
+        [[fallthrough]];
     default:
         fifo::write_data(p, len);
         return;
