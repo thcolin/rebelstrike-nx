@@ -12,7 +12,7 @@ index 0000000..67c93ce
 +namespace aurora {
 +// Shorter paths through the FIFO thread's work for each draw, with the results of the ones they stand in for. All on by
 +// default; R2_FIFO_FAST is the sum of those to keep, 0 for none.
-+// (1 is the game side's: how much of a vertex array is sent.)
++// (1 was tried and left out: docs/rogueleader-nx-1.0.3.md.)
 +enum FifoFast : uint32_t {
 +  FastTargetKey = 2, // the render target's key is hashed when the target changes, not for each draw
 +};

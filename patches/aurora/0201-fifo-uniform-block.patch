@@ -3,7 +3,7 @@ index 67c93ce..1cf5311 100644
 --- a/lib/fifo_fast.hpp
 +++ b/lib/fifo_fast.hpp
 @@ -9,6 +9,8 @@ namespace aurora {
- // (1 is the game side's: how much of a vertex array is sent.)
+ // (1 was tried and left out: docs/rogueleader-nx-1.0.3.md.)
  enum FifoFast : uint32_t {
    FastTargetKey = 2, // the render target's key is hashed when the target changes, not for each draw
 +  FastUniform = 4,   // a uniform block is put together without growth checks, its lights normalized when they change,
