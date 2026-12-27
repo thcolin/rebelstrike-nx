@@ -1,0 +1,154 @@
+diff --git a/lib/fifo_fast.hpp b/lib/fifo_fast.hpp
+index 365dd01..458799e 100644
+--- a/lib/fifo_fast.hpp
++++ b/lib/fifo_fast.hpp
+@@ -14,6 +14,7 @@ enum FifoFast : uint32_t {
+   FastIndices = 8,   // index lists are written in one pass
+   FastZFreeze = 16,  // a draw merged into the last one leaves only its vertices as the z-freeze reference
+   FastBindGroups = 32, // a set of textures and samplers already asked for in this frame is not looked up again
++  FastPipelines = 64, // a pipeline that is built, and its ubershader, are found by one hash of its state
+ };
+ 
+ inline bool fifo_fast(FifoFast path) noexcept {
+diff --git a/lib/gfx/pipeline_cache.cpp b/lib/gfx/pipeline_cache.cpp
+index c9f0520..9270155 100644
+--- a/lib/gfx/pipeline_cache.cpp
++++ b/lib/gfx/pipeline_cache.cpp
+@@ -4,6 +4,7 @@
+ #include "frame_packet.hpp"
+ #include "resources.hpp"
+ #include "hash.hpp"
++#include "../fifo_fast.hpp"
+ #include "../gx/pipeline.hpp"
+ #include "../gx/uber.hpp"
+ #include "../io.hpp"
+@@ -14,12 +15,14 @@
+ #include "../webgpu/gpu.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <condition_variable>
+ #include <deque>
+ #include <filesystem>
+ #include <functional>
+ #include <limits>
++#include <memory>
+ #include <mutex>
+ #include <optional>
+ #include <ranges>
+@@ -67,6 +70,29 @@ struct KnownPipeline {
+   uint32_t firstFrameUsed;
+ };
+ 
++// Pipelines this thread has seen built. They stay built until shutdown_pipeline_cache, and find_pipeline then only gives
++// back their reference: without this it copied the state four times, once into a function object of its own, to do so.
++struct BuiltPipeline {
++  PipelineRef ref = 0;
++  PipelineRef uber = 0; // the built ubershader pipeline for the same state, or 0
++};
++std::atomic<uint32_t> g_builtEpoch{1};
++
++static BuiltPipeline& built_pipeline(PipelineRef ref) {
++  struct Table {
++    uint32_t epoch = 0;
++    std::array<BuiltPipeline, 4096> slots; // a frame uses a few hundred, one cache line each
++  };
++  static thread_local std::unique_ptr<Table> table;
++  if (!table) {
++    table = std::make_unique<Table>();
++  }
++  if (const uint32_t epoch = g_builtEpoch.load(std::memory_order_relaxed); table->epoch != epoch) {
++    *table = {.epoch = epoch};
++  }
++  return table->slots[ref % table->slots.size()];
++}
++
+ struct SdlVfsSqliteFile {
+   sqlite3_file base;
+   SDL_IOStream* io = nullptr;
+@@ -1110,11 +1136,39 @@ PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTarge
+ }
+ 
+ PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking) {
++  if (fifo_fast(FastPipelines)) {
++    const PipelineRef ref = xxh3_hash(layout.key, xxh3_hash(config, static_cast<HashType>(ShaderType::GX)));
++    BuiltPipeline& built = built_pipeline(ref);
++    if (built.ref == ref) {
++      return ref;
++    }
++    remember_pipeline_config(ShaderType::GX, config, current_frame(), true);
++    resolve_pipeline(ShaderType::GX, config, layout, blocking ? PipelinePriority::Blocking : PipelinePriority::Normal);
++    if (pipeline_ready(ref)) {
++      built = {.ref = ref};
++    }
++    return ref;
++  }
+   remember_pipeline_config(ShaderType::GX, config, current_frame(), true);
+   return resolve_pipeline(ShaderType::GX, config, layout,
+                           blocking ? PipelinePriority::Blocking : PipelinePriority::Normal);
+ }
+ 
++PipelineRef find_uber_pipeline(PipelineRef specialized, const gx::PipelineConfig& config,
++                               const RenderTargetLayout& layout) {
++  if (!fifo_fast(FastPipelines)) {
++    return find_pipeline(gx::uber_pipeline_config(config), layout);
++  }
++  if (const auto& built = built_pipeline(specialized); built.ref == specialized && built.uber != 0) {
++    return built.uber;
++  }
++  const PipelineRef uber = find_pipeline(gx::uber_pipeline_config(config), layout);
++  if (auto& built = built_pipeline(specialized); built.ref == specialized && pipeline_ready(uber)) {
++    built.uber = uber;
++  }
++  return uber;
++}
++
+ #ifdef AURORA_ENABLE_RMLUI
+ PipelineRef find_pipeline(const rmlui::PipelineConfig& config) {
+   remember_pipeline_config(ShaderType::Rml, config, 0, true);
+@@ -1198,6 +1252,7 @@ void shutdown_pipeline_cache() {
+   g_pipelinesPerFrame = 0;
+   g_gpuCachePrunePending = false;
+   g_pipelines.clear();
++  g_builtEpoch.fetch_add(1, std::memory_order_relaxed);
+   g_knownPipelines.clear();
+   g_pipelineLayoutKey.reset();
+   g_pipelineQueue.clear();
+@@ -1224,6 +1279,9 @@ void end_pipeline_frame() {
+ }
+ 
+ bool pipeline_ready(PipelineRef ref) {
++  if (fifo_fast(FastPipelines) && ref != 0 && built_pipeline(ref).ref == ref) {
++    return true;
++  }
+   std::lock_guard guard{g_pipelineMutex};
+   const auto it = g_pipelines.find(ref);
+   return it != g_pipelines.end() && it->second.main;
+diff --git a/lib/gfx/pipeline_cache.hpp b/lib/gfx/pipeline_cache.hpp
+index 971d0fd..ecdf412 100644
+--- a/lib/gfx/pipeline_cache.hpp
++++ b/lib/gfx/pipeline_cache.hpp
+@@ -38,6 +38,9 @@ void end_pipeline_frame();
+ void rebuild_pipeline_cache();
+ 
+ PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking = false);
++// The ubershader pipeline that stands in for `specialized`, which find_pipeline gave for this config and layout.
++PipelineRef find_uber_pipeline(PipelineRef specialized, const gx::PipelineConfig& config,
++                               const RenderTargetLayout& layout);
+ PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking = false);
+ PipelineRef find_pipeline(const rmlui::PipelineConfig& config);
+ 
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index 2262c04..5f89591 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1330,7 +1330,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+     // Every fixed-function state seen gets its uber pipeline (remembered in the pipeline cache, so
+     // the startup precompile builds it): a shader never seen before then has one to stand in.
+     cache.uberRef = g_uberMode != UberMode::Off
+-                        ? gfx::find_pipeline(uber_pipeline_config(cache.config), gfx::get_render_target_layout())
++                        ? gfx::find_uber_pipeline(cache.pipelineRef, cache.config, gfx::get_render_target_layout())
+                         : gfx::PipelineRef{};
+     cache.specializedReady = false;
+     cache.targetLayoutKey = targetLayoutKey;
