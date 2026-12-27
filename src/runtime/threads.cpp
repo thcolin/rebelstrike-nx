@@ -456,6 +456,8 @@ void safepoint(Ctx& c, u32 pc) {
     // live run handles all of it at its next safepoint.
     if (g_oracleIo) [[unlikely]] return oracleSafepoint();
     g_safepoints++;
+    const bool det = deterministicClock();
+    if (det && !detTick(pc) && !g_irqLine && !state::g_pending) return;
 #if defined(__SWITCH__)
     // RL-NX (Stage 3): the stack accessors (ctx.h rd32S...) assume r1 is in cached MEM1; say so once if it is not
     if (!inArena(c.r[1])) [[unlikely]] {
@@ -471,9 +473,8 @@ void safepoint(Ctx& c, u32 pc) {
     // Cleared before the looks below, with a full barrier: the GP worker counts its event, then raises the flag. A plain
     // store could land after gxGpPoll had read the old count and erase that raise (arm64 reorders them); the event then
     // waited for the next timer event, up to a retrace.
-    __atomic_exchange_n(&g_irqPending, 0u, __ATOMIC_SEQ_CST);
+    __atomic_exchange_n(&g_irqPending, u32(det), __ATOMIC_SEQ_CST);
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (deterministicClock()) [[unlikely]] detTick();
     // RL-NX (9.57): PE events the GP thread posted (it raised g_irqPending to get here), and the bytes queued for
     // it made visible, so a guest waiting on a loop back-edge lets the GP get on.
     gxGpPoll();

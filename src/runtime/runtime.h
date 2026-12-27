@@ -87,7 +87,7 @@ u64 guestStateHash();
 
 // R2_DETERMINISTIC=1 replaces the guest's wall clock with one its own code moves (events.cpp, detInit).
 // detTick: a loop back-edge; detAdvanceFrame: the game starts a frame.
-void detTick();
+bool detTick(u32 pc);  // (true: an event is due)
 void detAdvanceFrame();
 bool deterministicClock();
 

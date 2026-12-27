@@ -20,6 +20,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 #include "perfmon.h"  // RL-NX: PERF LOG idle timer
 #include "runtime.h"
@@ -191,10 +193,21 @@ void detInit() {
          double(s_detFrameTb) * 1000.0 / double(kTbClock));
 }
 
-// safepoint(): time passes; the flag stays up so that the next back-edge comes here too
-void detTick() {
+// safepoint(): time passes. g_irqPending stays up so that the next back-edge comes here too.
+bool detTick(u32 pc) {
     s_detTb += s_detStep;
-    g_irqPending = 1;
+    if (static const bool prof = envFlag("R2_DET_PROF"); prof) [[unlikely]] {  // which loops the time goes to
+        static std::unordered_map<u32, u64> hist;
+        static u64 n = 0;
+        hist[pc]++;
+        if (++n % 50000000 == 0) {
+            std::vector<std::pair<u64, u32>> v;
+            for (const auto& [a, c] : hist) v.push_back({c, a});
+            std::sort(v.rbegin(), v.rend());
+            for (size_t i = 0; i < 12 && i < v.size(); i++) logf("det", "%08X %5.1f%%", v[i].second, double(v[i].first) * 100.0 / double(n));
+        }
+    }
+    return s_detTb >= s_earliest.load(std::memory_order_relaxed);
 }
 
 // The game handed over a frame (on the game thread)
