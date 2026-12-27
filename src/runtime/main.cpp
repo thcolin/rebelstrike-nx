@@ -709,13 +709,16 @@ void viFrameHook() {
         s = *end ? end + 1 : end;
     }
     // R2_PEEK=<addr>:<len>[,...] (hex; virtual VM addresses work while their page is mapped):
-    // log those guest words every R2_PEEK_EVERY vblanks (default 30).
+    // log those guest words every R2_PEEK_EVERY vblanks (default 30). <addr>><offset> follows a pointer:
+    // 800A0F94>0>14 is the word at +14 of what the first word of [800A0F94] points to.
     static const char* peekSpec = getenv("R2_PEEK");
     static const u32 peekEvery = getenv("R2_PEEK_EVERY") ? u32(atoi(getenv("R2_PEEK_EVERY"))) : 30;
     if (peekSpec && peekEvery && s_frames % peekEvery == 0) {
         for (const char* s = peekSpec; *s;) {
             char* end;
-            const u32 addr = u32(strtoul(s, &end, 16)), len = *end == ':' ? u32(strtoul(end + 1, &end, 16)) : 4;
+            u32 addr = u32(strtoul(s, &end, 16));
+            while (*end == '>') addr = peekGuest32(addr) + u32(strtoul(end + 1, &end, 16));
+            const u32 len = *end == ':' ? u32(strtoul(end + 1, &end, 16)) : 4;
             std::string line;
             for (u32 o = 0; o < len; o += 4) {
                 char b[12];
