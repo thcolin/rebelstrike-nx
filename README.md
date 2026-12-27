@@ -26,7 +26,7 @@ No CPU is emulated; the GameCube's system, sound and graphics are rebuilt around
 |:---:|:---:|:---:|
 | ![Mission selection screen, in French](docs/images/mission-select.webp) | ![The X-wing in its hangar](docs/images/x-wing.webp) | ![Flying over the plains of Ralltiir](docs/images/ralltiir.webp) |
 
-All pictures are captures from the console, frame counter included.
+All pictures are captures from the console, frame counter included, from before the 16:9 view: they are stretched.
 
 Looking for the game before this one, Rogue Leader? digdat0's
 [RogueLeaderNX](https://github.com/digdat0/RogueLeaderNX) runs it on the Switch, and this port is built on its Switch code.
@@ -38,22 +38,30 @@ Looking for the game before this one, Rogue Leader? digdat0's
 | Title, menus, movies | ✅ |
 | Revenge of the Empire, the first mission | ✅ played to its end on the console |
 | Six more missions: training on Tatooine, the Death Star rescue, Relics of Geonosis, Defenders of Ralltiir, Extraction from Ralltiir, Hoth | ✅ each run on the console for a minute or more by a script |
-| The other missions | ❔ not tried on the console |
+| The other thirteen missions | 🟡 seen on Linux, not on the console yet |
+| Co-op (13 missions) and versus (23 arenas), split screen | 🟡 seen on Linux, not on the console yet |
+| True 16:9 at 720 lines, or 4:3 with bars | 🟡 seen on Linux, not on the console yet |
 | Saves: create, load after a restart | ✅ |
 | Text and voices in French | ✅ |
-| Text in German, Spanish or Italian | ❔ the texts are on the disc and the setting exists, nobody has tried it |
+| Text in German, Spanish or Italian | 🟡 seen on Linux, not on the console yet. Of the 948 texts read, out of 1,037, none is missing; in Spanish the disc itself left two in English |
 | Sound | 🟡 heard on the console, with cuts in the slow battles. On 26 December their cause was fixed and the decoder of the music and voices replaced; a program found its output identical to the old one's, nobody has listened to it yet |
-| Co-op and versus | ❔ not tried |
 | Docked mode | ❔ not tried. The port always gives the Switch a 720p picture |
+
+"Seen on Linux" means this code, built for Linux with Red Three's renderer and played by a script on a deterministic clock.
+It proves the game, its missions and its texts. It says nothing of the Switch's own renderer, speed or controllers.
 
 Known problems:
 
-- **The picture is stretched.** The game draws in 4:3 and the port fills the Switch's 16:9 screen with it.
-- The game draws at the GameCube's own resolution, 640x480, and the port enlarges that to 720p, so edges look jagged.
-- Defenders of Ralltiir drops to about 20 fps for some fifteen seconds at the height of the battle.
+- **Below 30 fps the game slows down** instead of skipping: at 20 fps it runs at about two thirds of its speed. Above 30
+  fps it keeps its real speed.
+- Defenders of Ralltiir dropped to about 20 fps for some fifteen seconds at the height of the battle, before the changes of
+  27 December. They should help; nobody has measured them on the console.
+- 16:9 shows more of the world, so it costs more: 14 % more draws a frame over Ralltiir. Two players cost more still, up to
+  13,800 draws a frame against 10,200 in the heaviest solo flight measured. The menu can go back to 4:3 and to 480 lines.
 - The first visit to a mission can run at 10 to 25 fps while the Switch compiles its shaders. They are kept on the SD
   card, so the next visits are not affected. A [shader pack](#4-optional-the-shader-pack) makes part of them ahead.
-- The first start after copying large files to the SD card takes much longer than the next ones.
+- The first start after copying large files to the SD card takes much longer than the next ones: each read from the card
+  then takes ten times longer for a while. Nothing in the port was found to cause it.
 
 This port starts from Red Three, a desktop port, and may share its own problems: they are in
 [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
@@ -63,7 +71,7 @@ This port starts from Red Three, a desktop port, and may share its own problems:
 Measured on a Switch in handheld mode on 26 December 2026, with the shaders of these missions already compiled and the
 game started from the HOME menu.
 [sys-clk](https://github.com/retronx-team/sys-clk), a tool that sets the console's clocks, was at CPU 1785 MHz; the port
-itself asks for GPU 460 MHz. **At the console's stock CPU clock the game has not been measured**, and is certainly slower.
+itself asks for GPU 460 MHz. The game was then drawn in 4:3 at 480 lines, and without the changes of 27 December. **At the console's stock CPU clock the game has not been measured**, and is certainly slower.
 
 | Scene | Average fps |
 |---|---|
@@ -173,6 +181,10 @@ then gets three cores and runs slower. From the Album there is not enough memory
 | Z | R |
 | D-pad, Start | D-pad, + |
 
+For two players, turn on the second controller before choosing co-op or versus: the game only offers them with two. The
+first player is the console in handheld mode, or else the first controller; a single Joy-Con held sideways works. A player whose controller
+turns off during a game keeps his place, but the game does not pause.
+
 **−** opens the port's own menu over the game, and closes it. Up and down move, A switches a row:
 
 | Row | Effect |
@@ -192,7 +204,8 @@ The menu writes `config/settings.cfg`, one `NAME=VALUE` a line. You can add line
 
 | Line | Effect |
 |---|---|
-| `R2_LANGUAGE=fr` | text and voices in French. `de`, `es` and `it` are for the text only, the disc has no voices for them |
+| `R2_LANGUAGE=fr` | text and voices in French. `de`, `es` and `it` change the text; the disc only has English and French voices, chosen in the game's Options |
+| `R2_FIFO_FAST=0` | the graphics thread's work done the old way, to compare: [what came from RogueLeaderNX 1.0.3](docs/rogueleader-nx-1.0.3.md) |
 
 If something breaks, copy `logs/log.txt` **before starting the game again**, since each start replaces it, and open an
 [issue](../../issues) with it.
