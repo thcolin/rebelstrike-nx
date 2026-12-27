@@ -50,9 +50,15 @@ estimated for the heavy flight above.
 | 13 | A display copy that clears hands over the frame's image (`R2_EFB_SWAP`, stage 173) | **Not taken**: the GPU is not the limit | GPU | Pictures on Linux | None on the FIFO thread |
 | 14 | Aurora and the deko3d layer at `-O3 -fno-semantic-interposition`, then Clang with a profile (stages 168, 173) | **Not taken.** The flags gave him "no measurable frame gain"; the profile needs a console or his PC program | Everything in Aurora | The program links | |
 
-All of 2 to 7 together were also flown on Linux, on a clock that makes two runs alike, against `R2_FIFO_FAST=0`. Defenders of
-Ralltiir: 20 pictures of 20 identical to the byte. Revenge of the Empire: 10 of 20 identical; the other 10 differ by a few dozen
-to two thousand pixels, and so do the same 10 between two runs of the old paths.
+2 to 7 together were also flown on Linux, on a clock that makes two runs alike, against `R2_FIFO_FAST=0`:
+
+- Defenders of Ralltiir, ubershaders on as on the console: 20 pictures of 20 identical to the byte. The FIFO thread used
+  22.9 s of processor instead of 27.3 over the whole run, 16 % less (one run each, Intel processor, menus included).
+- Revenge of the Empire: 10 pictures of 20 identical. The other 10 differ by a few pixels to two thousand, and so do the same
+  10 between two runs of the old paths.
+
+16 % of the 21.9 ms above is 3.5 ms, the sum of the low ends of the table. That is the estimate to keep: Yavin's heavy flight
+from 42 to 49 fps at most, where the game thread, at 83 %, becomes the next limit.
 
 What does not help the limit of this port:
 
