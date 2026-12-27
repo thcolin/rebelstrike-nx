@@ -91,6 +91,7 @@ struct Still {
 } s_still;
 
 bool s_flight = false;  // the player's craft flies (hle_game.cpp)
+bool s_flight2 = false;  // player 2's
 bool s_toggle = false;  // GyroMode::Toggle: on
 bool s_buttonWas = false;
 u32 s_samples = 0;  // gyro samples handled (R2_GYRO_LOG)
@@ -486,8 +487,8 @@ void init() {
     });
 }
 
-void setFlight(bool flying) { s_flight = flying; }
-bool flying() { return s_flight; }  // RL-NX (2026-11-27): INVERT FLIGHT reads it (input.cpp)
+void setFlight(bool flying, bool flying2) { s_flight = flying, s_flight2 = flying2; }
+bool flying(int port) { return port == 0 ? s_flight : port == 1 && s_flight2; }  // RL-NX (2026-11-27): INVERT FLIGHT reads it (input.cpp)
 std::string controllerName() {
     // (the menu: also before the game runs and while gyro aiming is off, when apply looks for none)
     if (input::JoystickAccess joy; joy) {

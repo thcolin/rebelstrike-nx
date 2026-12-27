@@ -747,6 +747,7 @@ void init(bool pads) {
     }
     if (const char* s = getenv("R2_INPUT")) parseScript(s, s_script);
     if (const char* s = getenv("R2_INPUT2")) parseScript(s, s_script2);
+    if (envFlag("R2_INVERT_FLIGHT")) s_invertFlight = true;
     s_ready = true;
 }
 
@@ -822,6 +823,8 @@ int port1Triggers(TriggerView& v) {
     return 1;
 }
 
+static bool inverted(int port) { return s_invertFlight.load(std::memory_order_relaxed) && gyro::flying(port); }
+
 void poll() {
     if (!s_ready) return;
     s_vblank++;
@@ -832,7 +835,7 @@ void poll() {
         for (int i = 0; i < PAD_CHANMAX; i++)
             if (auto& e = st[i]; e.err == PAD_ERR_NONE) {
                 mainStickToGame(float(e.stickX) / 127.f, float(e.stickY) / 127.f, e.stickX, e.stickY);
-                if (s_invertFlight.load(std::memory_order_relaxed) && gyro::flying())  // RL-NX: INVERT FLIGHT
+                if (inverted(i))  // RL-NX: INVERT FLIGHT
                     e.stickY = e.stickY == -128 ? s8(127) : s8(-e.stickY);
                 cStickToGame(float(e.substickX) / 127.f, float(e.substickY) / 127.f, e.substickX, e.substickY);
                 curvePort(e, i);
@@ -901,8 +904,8 @@ void poll() {
         st[0].button |= u16(scripted);
         if (scripted & kTrigL) st[0].triggerLeft = trigL;
         if (scripted & kTrigR) st[0].triggerRight = trigR;
-        if (scripted & kStickUp) st[0].stickY = 127;
-        if (scripted & kStickDown) st[0].stickY = -127;
+        if (scripted & kStickUp) st[0].stickY = inverted(0) ? -127 : 127;
+        if (scripted & kStickDown) st[0].stickY = inverted(0) ? 127 : -127;
         if (scripted & kStickLeft) st[0].stickX = -127;
         if (scripted & kStickRight) st[0].stickX = 127;
         if (scripted & kCUp) st[0].substickY = 127;
@@ -919,6 +922,7 @@ void poll() {
         st[1].button = u16(b2);
         st[1].stickX = (b2 & kStickLeft) ? -127 : (b2 & kStickRight) ? 127 : 0;
         st[1].stickY = (b2 & kStickDown) ? -127 : (b2 & kStickUp) ? 127 : 0;
+        if (inverted(1)) st[1].stickY = s8(-st[1].stickY);
         st[1].substickX = st[1].substickY = 0;
         st[1].triggerLeft = st[1].triggerRight = 0;
     }

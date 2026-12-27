@@ -2,6 +2,7 @@
 // (hle_ViewportAspect), the hold-to-skip for cutscenes and the passcode unlocks (unlocks::,
 // below). Rogue Leader's other cheats (invincibility, infinite bombs, ...) are not here yet.
 #include "funcs.h"
+#include "gyro.h"
 #include "runtime.h"
 #include "savestate.h"
 #include "settings.h"
@@ -1251,7 +1252,7 @@ static void hle_ObjectPauseUpdate(Ctx& c) { pauseEventUpdate<0x164, f_7F3854B0>(
 // (0x7F38EF08), +0x6C8 how far its loop is (1-5 while its frames run, 6 once it is over), +0x6CC the ports of its
 // players, bit n: port n + 1, which the game reads to skip a cutscene (0x7F37F264): 3 in co-op and versus. These run in
 // the retrace interrupt, so only pages the game has in memory are read (peek: 0 for the others).
-constexpr u32 kR13 = 0x800A88A0u, kLevelPtr = kR13 - 0x7F98u;
+constexpr u32 kR13 = 0x800A88A0u, kLevelPtr = kR13 - 0x7F98u, kPlayersPtr = kR13 - 30988u;
 constexpr u32 kPauseBits = 0x7F814ED4u;  // the main loop stops the game's time while either of the low two is set
 
 static bool present(u32 a) { return isVm(a) ? vmMapped(a) : a - 0x80000000u < kMem1Size; }
@@ -1273,6 +1274,43 @@ static int playingPorts(u32 level) {
     return ports;
 }
 
+static bool flyingType(u32 type) {
+    switch (type) {
+    case 0x7F44AE60u:  // A-wing
+    case 0x7F44DB70u:  // B-wing
+    case 0x7F44F670u:  // cloud car
+    case 0x7F45166Cu:  // Imperial shuttle
+    case 0x7F488BA0u:  // Jedi starfighter
+    case 0x7F458EE4u:  // Millennium Falcon
+    case 0x7F458F78u:  // Millennium Falcon, small
+    case 0x7F45F32Cu:  // Naboo starfighter
+    case 0x7F461654u:  // T-16 Skyhopper
+    case 0x7F463EE4u:  // Slave I
+    case 0x7F463F78u:  // Slave I, Episode II
+    case 0x7F47F89Cu:  // snowspeeder
+    case 0x7F469260u:  // TIE Bomber
+    case 0x7F46C9E0u:  // TIE Fighter
+    case 0x7F46B1C4u:  // TIE Hunter
+    case 0x7F4677ECu:  // TIE Interceptor
+    case 0x7F46E0E0u:  // TIE Advanced
+    case 0x7F4483CCu:  // X-wing
+    case 0x7F465F1Cu:  // Y-wing
+        return true;
+    }
+    return false;
+}
+
+// The craft of a player (the player manager at r13 - 30988: 0x26E8 bytes a player, +0 his object), when it is one whose
+// stick pitches it. The object's vtable (+0x68C) starts with its class's type function; these are the OBJ*Player classes
+// of the flying craft. Left out: on foot, the tauntaun, AT-ST, AT-PT, the turrets, and the speeders that hug the ground.
+static bool playerFlies(u32 port) {
+    const u32 players = peek(kPlayersPtr), object = players ? peek(players + port * 0x26E8u) : 0;
+    const u32 vtable = object ? peek(object + 0x68C) : 0, type = vtable ? peek(vtable + 4) : 0;
+    static bool last[2] = {};
+    if (!type) return last[port];  // (a page the pager has put away)
+    return last[port] = flyingType(type);
+}
+
 // R2_WIN=<seconds>[;<seconds>...] and R2_LOSE, for tests: end the first, second, ... mission part this long into its
 // play (0 or nothing: leave that one alone; cutscenes and movies do not count). In a mission this is the scripts' own
 // "end the mission" command (0x7F4F0DF8, from the script interpreter 0x7F4F278C): byte +2 of the command says won (0),
@@ -1289,9 +1327,17 @@ static struct {
 
 static void levelFrame() {
     const u32 level = peek(kLevelPtr);
+    const int ports = playingPorts(level);
     if (level && present(level + 0x6C8))
         if (const u32 stage = rd32(level + 0x6C8); stage == 0 || stage == 6) s_end.newLevel = true;
-    input::setPlayers(playingPorts(level));
+    input::setPlayers(ports);
+    const bool steering = ports && level && !s_skip && peek(level + 4) == 0 && !(peek(kPauseBits) & 3);
+    int flying = 0;
+    for (u32 p = 0; steering && p < 2; p++)
+        if ((ports >> p) & 1 && playerFlies(p)) flying |= 1 << p;
+    gyro::setFlight(flying & 1, flying & 2);
+    static int logged = -1;
+    if (flying != logged) logf("level", "players flying: %d", logged = flying);
 }
 
 // A level's own call at the end of each frame of play (vtable +0xA4), the same for every mission
