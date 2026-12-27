@@ -1,0 +1,85 @@
+diff --git a/lib/fifo_fast.hpp b/lib/fifo_fast.hpp
+new file mode 100644
+index 0000000..67c93ce
+--- /dev/null
++++ b/lib/fifo_fast.hpp
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include <cstdint>
++#include <cstdlib>
++
++namespace aurora {
++// Shorter paths through the FIFO thread's work for each draw, with the results of the ones they stand in for. All on by
++// default; R2_FIFO_FAST is the sum of those to keep, 0 for none.
++// (1 was tried and left out: docs/rogueleader-nx-1.0.3.md.)
++enum FifoFast : uint32_t {
++  FastTargetKey = 2, // the render target's key is hashed when the target changes, not for each draw
++};
++
++inline bool fifo_fast(FifoFast path) noexcept {
++  static const uint32_t paths = [] {
++    const char* v = std::getenv("R2_FIFO_FAST");
++    return v != nullptr && *v != '\0' ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : ~0u;
++  }();
++  return (paths & path) != 0;
++}
++} // namespace aurora
+diff --git a/lib/gfx/frame_packet.hpp b/lib/gfx/frame_packet.hpp
+index 3694ba9..20d28ed 100644
+--- a/lib/gfx/frame_packet.hpp
++++ b/lib/gfx/frame_packet.hpp
+@@ -5,6 +5,7 @@
+ #include "tex_palette_conv.hpp"
+ #include "texture.hpp"
+ #include "efb.hpp"
++#include "../fifo_fast.hpp"
+ 
+ #include <array>
+ #include <cstddef>
+@@ -136,7 +137,22 @@ struct RenderPass {
+   }
+ };
+ 
+-inline void finalize_render_target_layout(RenderTargetLayout& layout) noexcept {
++// Whether two layouts hash to the same key: the fields hash_render_target_layout reads.
++inline bool same_target_key(const RenderTargetLayout& a, const RenderTargetLayout& b) noexcept {
++  if (a.colorAttachmentCount != b.colorAttachmentCount || a.depthStencilFormat != b.depthStencilFormat ||
++      a.sampleCount != b.sampleCount) {
++    return false;
++  }
++  for (uint32_t i = 0; i < a.colorAttachmentCount; ++i) {
++    if (a.colorAttachments[i].semantic != b.colorAttachments[i].semantic ||
++        a.colorAttachments[i].format != b.colorAttachments[i].format) {
++      return false;
++    }
++  }
++  return true;
++}
++
++inline uint64_t hash_render_target_layout(const RenderTargetLayout& layout) noexcept {
+   Hasher hasher{};
+   hasher.update(layout.colorAttachmentCount);
+   for (uint32_t i = 0; i < layout.colorAttachmentCount; ++i) {
+@@ -145,7 +161,20 @@ inline void finalize_render_target_layout(RenderTargetLayout& layout) noexcept {
+   }
+   hasher.update(static_cast<uint32_t>(layout.depthStencilFormat));
+   hasher.update(layout.sampleCount);
+-  layout.key = hasher.digest();
++  return hasher.digest();
++}
++
++inline void finalize_render_target_layout(RenderTargetLayout& layout) noexcept {
++  // Asked for by every draw, and the same as the last one's but for a change of target
++  static thread_local RenderTargetLayout last{};
++  static thread_local bool hasLast = false;
++  if (fifo_fast(FastTargetKey) && hasLast && same_target_key(layout, last)) {
++    layout.key = last.key;
++    return;
++  }
++  layout.key = hash_render_target_layout(layout);
++  last = layout;
++  hasLast = true;
+ }
+ 
+ inline RenderTargetLayout RenderPass::target_layout() const noexcept {

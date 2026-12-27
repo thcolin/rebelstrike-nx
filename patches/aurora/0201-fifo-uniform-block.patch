@@ -1,0 +1,167 @@
+diff --git a/lib/fifo_fast.hpp b/lib/fifo_fast.hpp
+index 67c93ce..1cf5311 100644
+--- a/lib/fifo_fast.hpp
++++ b/lib/fifo_fast.hpp
+@@ -9,6 +9,8 @@ namespace aurora {
+ // (1 was tried and left out: docs/rogueleader-nx-1.0.3.md.)
+ enum FifoFast : uint32_t {
+   FastTargetKey = 2, // the render target's key is hashed when the target changes, not for each draw
++  FastUniform = 4,   // a uniform block is put together without growth checks, its lights normalized when they change,
++                     // and the last one is used again when nothing in it did
+ };
+ 
+ inline bool fifo_fast(FifoFast path) noexcept {
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+index 531f62c..ccb8e98 100644
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -1,11 +1,15 @@
+ #include "shader_info.hpp"
+ 
++#include "../fifo_fast.hpp"
++#include "../gfx/frame.hpp"
+ #include "../gfx/recording.hpp"
+ #include "uber.hpp"
+ 
+ #include <atomic>
+ #include <cmath>
+ #include <cstddef>
++#include <cstring>
++#include <type_traits>
+ 
+ #include <tracy/Tracy.hpp>
+ 
+@@ -28,6 +32,37 @@ Light normalize_light_dir(Light light) {
+   return light;
+ }
+ 
++// The lights as the shaders take them, normalized again only when their bytes change.
++const std::array<Light, GX::MaxLights>& normalized_lights() noexcept {
++  static std::array<Light, GX::MaxLights> raw, unit;
++  static bool filled = false;
++  for (size_t i = 0; i < raw.size(); ++i) {
++    if (!filled || std::memcmp(&raw[i], &g_gxState.lights[i], sizeof(Light)) != 0) {
++      raw[i] = g_gxState.lights[i];
++      unit[i] = normalize_light_dir(raw[i]);
++    }
++  }
++  filled = true;
++  return unit;
++}
++
++// fill_uniform's other target than a ByteBuffer: memory that holds any uniform block, so nothing is checked
++struct UniformBlock {
++  alignas(16) uint8_t bytes[MaxUniformSize];
++  size_t length = 0;
++
++  void reserve_extra(size_t) noexcept {}
++  void append(const void* data, size_t size) noexcept {
++    std::memcpy(bytes + length, data, size);
++    length += size;
++  }
++  template <typename T>
++  void append(const T& obj) noexcept {
++    std::memcpy(bytes + length, &obj, sizeof(T));
++    length += sizeof(T);
++  }
++};
++
+ Vec4<float> texture_size_bias(const gfx::TextureBind& tex) {
+   auto width = static_cast<float>(tex.texObj.width());
+   auto height = static_cast<float>(tex.texObj.height());
+@@ -532,24 +567,25 @@ static Fog draw_fog() noexcept {
+   return fog;
+ }
+ 
+-static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
++template <typename Buffer>
++static void fill_uniform(Buffer& buf, const ShaderInfo& info) noexcept {
+   buf.reserve_extra(info.uniformSize);
+ 
+-  buf.append<f32>(g_gxState.renderViewport.width);
+-  buf.append<f32>(g_gxState.renderViewport.height);
+-  buf.append<f32>(g_gxState.logicalViewport.width);
+-  buf.append<f32>(g_gxState.logicalViewport.height);
++  buf.template append<f32>(g_gxState.renderViewport.width);
++  buf.template append<f32>(g_gxState.renderViewport.height);
++  buf.template append<f32>(g_gxState.logicalViewport.width);
++  buf.template append<f32>(g_gxState.logicalViewport.height);
+   if (info.lineMode != 0) {
+     if (info.lineMode == 3) { // GX_POINTS
+-      buf.append<f32>(static_cast<f32>(g_gxState.pointSize) / 6.f);
+-      buf.append<f32>(1.0f);
+-      buf.append<f32>(tex_offset(g_gxState.pointTexOffset));
+-      buf.append<u32>(point_texcoord_mask());
++      buf.template append<f32>(static_cast<f32>(g_gxState.pointSize) / 6.f);
++      buf.template append<f32>(1.0f);
++      buf.template append<f32>(tex_offset(g_gxState.pointTexOffset));
++      buf.template append<u32>(point_texcoord_mask());
+     } else { // GX_LINES / GX_LINESTRIP
+-      buf.append<f32>(static_cast<f32>(g_gxState.lineWidth) / 6.f);
+-      buf.append<f32>(g_gxState.lineHalfAspect ? 0.5f : 1.f);
+-      buf.append<f32>(tex_offset(g_gxState.lineTexOffset));
+-      buf.append<u32>(line_texcoord_mask());
++      buf.template append<f32>(static_cast<f32>(g_gxState.lineWidth) / 6.f);
++      buf.template append<f32>(g_gxState.lineHalfAspect ? 0.5f : 1.f);
++      buf.template append<f32>(tex_offset(g_gxState.lineTexOffset));
++      buf.template append<u32>(line_texcoord_mask());
+     }
+   }
+   buf.append(draw_projection());
+@@ -568,9 +604,7 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
+ 
+   // (sideways tap offsets into wide effect maps scaled back: draw_tex_mtxs, gx.cpp)
+   const auto& texMtxs = draw_tex_mtxs(info);
+-  for (int i = 0; i < MaxTexMtx; i++) {
+-    buf.append(texMtxs[i]);
+-  }
++  buf.append(texMtxs);
+   // XF row 60 (GX_IDENTITY) used as a position matrix
+   buf.append(Mat3x4<float>{{1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}});
+ 
+@@ -586,12 +620,16 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
+   if (info.lightingEnabled) {
+     // Lights
+     static_assert(sizeof(g_gxState.lights) == 80 * GX::MaxLights);
+-    for (const auto& light : g_gxState.lights) {
+-      buf.append(normalize_light_dir(light));
++    if constexpr (std::is_same_v<Buffer, UniformBlock>) {
++      buf.append(normalized_lights());
++    } else {
++      for (const auto& light : g_gxState.lights) {
++        buf.append(normalize_light_dir(light));
++      }
+     }
+     // Light state for all channels
+     for (int i = 0; i < 4; ++i) {
+-      buf.append<u32>(g_gxState.colorChannelState[i].lightMask.to_ulong());
++      buf.template append<u32>(g_gxState.colorChannelState[i].lightMask.to_ulong());
+     }
+   }
+   for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
+@@ -648,6 +686,25 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
+ 
+ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
+   ZoneScoped;
++  if (fifo_fast(FastUniform)) {
++    // two blocks by turns: this draw's, and the last one pushed with its place in that frame's buffer
++    static UniformBlock blocks[2];
++    static u32 pushed = 0;
++    static u32 pushedFrame = UINT32_MAX;
++    static gfx::Range pushedRange{};
++    UniformBlock& block = blocks[pushed ^ 1];
++    block.length = 0;
++    fill_uniform(block, info);
++    const u32 frame = gfx::current_frame();
++    if (frame == pushedFrame && frame != UINT32_MAX && block.length == blocks[pushed].length &&
++        std::memcmp(block.bytes, blocks[pushed].bytes, block.length) == 0) {
++      return pushedRange;
++    }
++    pushedRange = gfx::push_uniform(block.bytes, block.length);
++    pushedFrame = frame;
++    pushed ^= 1;
++    return pushedRange;
++  }
+   static ByteBuffer buf;
+   buf.clear();
+   fill_uniform(buf, info);

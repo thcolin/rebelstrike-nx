@@ -1,0 +1,151 @@
+diff --git a/lib/fifo_fast.hpp b/lib/fifo_fast.hpp
+index f6c8fe9..365dd01 100644
+--- a/lib/fifo_fast.hpp
++++ b/lib/fifo_fast.hpp
+@@ -13,6 +13,7 @@ enum FifoFast : uint32_t {
+                      // and the last one is used again when nothing in it did
+   FastIndices = 8,   // index lists are written in one pass
+   FastZFreeze = 16,  // a draw merged into the last one leaves only its vertices as the z-freeze reference
++  FastBindGroups = 32, // a set of textures and samplers already asked for in this frame is not looked up again
+ };
+ 
+ inline bool fifo_fast(FifoFast path) noexcept {
+diff --git a/lib/gfx/resource_cache.cpp b/lib/gfx/resource_cache.cpp
+index 8c131ab..c10fdff 100644
+--- a/lib/gfx/resource_cache.cpp
++++ b/lib/gfx/resource_cache.cpp
+@@ -4,6 +4,8 @@
+ #include "hash.hpp"
+ #include "../webgpu/gpu.hpp"
+ 
++#include <array>
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <mutex>
+@@ -46,6 +48,7 @@ absl::flat_hash_map<BindGroupRef, CachedBindGroup> g_cachedBindGroups;
+ absl::flat_hash_map<SamplerRef, wgpu::Sampler> g_cachedSamplers;
+ std::mutex g_bindGroupCacheMutex;
+ std::mutex g_samplerCacheMutex;
++std::atomic<uint32_t> g_cacheEpoch{1};
+ 
+ } // namespace
+ 
+@@ -54,6 +57,7 @@ namespace detail {
+ void clear_bind_group_cache() {
+   std::lock_guard lock{g_bindGroupCacheMutex};
+   g_cachedBindGroups.clear();
++  g_cacheEpoch.fetch_add(1, std::memory_order_relaxed);
+ }
+ 
+ void expire_cached_bind_groups() {
+@@ -77,6 +81,7 @@ void shutdown_resource_cache() {
+   clear_bind_group_cache();
+   std::lock_guard lock{g_samplerCacheMutex};
+   g_cachedSamplers.clear();
++  g_cacheEpoch.fetch_add(1, std::memory_order_relaxed);
+ }
+ 
+ } // namespace detail
+@@ -114,4 +119,22 @@ wgpu::Sampler sampler_ref(const wgpu::SamplerDescriptor& descriptor) {
+   return it->second;
+ }
+ 
++WGPUSampler sampler_handle(const wgpu::SamplerDescriptor& descriptor) {
++  struct Slot {
++    HashType id = 0;
++    WGPUSampler sampler = nullptr;
++    uint32_t epoch = 0;
++  };
++  static std::array<Slot, 64> slots;
++  const auto id = xxh3_hash(descriptor);
++  const uint32_t epoch = resource_cache_epoch();
++  Slot& slot = slots[id % slots.size()];
++  if (slot.id != id || slot.epoch != epoch) {
++    slot = {id, sampler_ref(descriptor).Get(), epoch};
++  }
++  return slot.sampler;
++}
++
++uint32_t resource_cache_epoch() noexcept { return g_cacheEpoch.load(std::memory_order_relaxed); }
++
+ } // namespace aurora::gfx
+diff --git a/lib/gfx/resource_cache.hpp b/lib/gfx/resource_cache.hpp
+index c133abd..2ade9c0 100644
+--- a/lib/gfx/resource_cache.hpp
++++ b/lib/gfx/resource_cache.hpp
+@@ -7,6 +7,10 @@ namespace aurora::gfx {
+ BindGroupRef bind_group_ref(const WGPUBindGroupDescriptor& descriptor);
+ wgpu::BindGroup find_bind_group(BindGroupRef id);
+ wgpu::Sampler sampler_ref(const wgpu::SamplerDescriptor& descriptor);
++// sampler_ref's without a reference of its own: the cache keeps every sampler until shutdown. One thread's use.
++WGPUSampler sampler_handle(const wgpu::SamplerDescriptor& descriptor);
++// Counts the times cached bind groups and samplers were all dropped.
++uint32_t resource_cache_epoch() noexcept;
+ 
+ namespace detail {
+ void clear_bind_group_cache();
+diff --git a/lib/gx/gx.cpp b/lib/gx/gx.cpp
+index fc73215..df4f175 100644
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -7,6 +7,9 @@
+ #include "../webgpu/gpu.hpp"
+ #include "../internal.hpp"
+ #include "../window.hpp"
++#include "../fifo_fast.hpp"
++#include "../gfx/frame.hpp"
++#include "../gfx/hash.hpp"
+ #include "../gfx/resources.hpp"
+ #include "../gfx/recording.hpp"
+ #include "../gfx/resource_cache.hpp"
+@@ -725,6 +728,34 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
+     return {};
+   }
+ 
++  // Asked for by most draws that are not merged, and a frame has a few hundred different sets. A set asked for in this
++  // frame is in the cache until long after it, with the views its handles name, so the handles are enough to know it.
++  struct KnownGroup {
++    uint64_t handles = 0;
++    gfx::BindGroupRef group = 0;
++    u32 frame = UINT32_MAX;
++    u32 epoch = 0;
++  };
++  static std::array<KnownGroup, 2048> knownGroups;
++  KnownGroup* known = nullptr;
++  if (fifo_fast(FastBindGroups)) {
++    std::array<const void*, MaxTextures * 2> handles;
++    for (u32 i = 0; i < MaxTextures; ++i) {
++      const auto& tex = g_gxState.textures[i];
++      const bool used = tex && (info.sampledTextures[i] || info.sampledIndTextures[i]);
++      handles[i * 2] = used ? tex.ref->sampleTextureView.Get() : sEmptyTextureView.Get();
++      handles[i * 2 + 1] = used ? gfx::sampler_handle(tex.get_descriptor()) : sEmptySampler.Get();
++    }
++    const uint64_t hash = xxh3_hash_s(handles.data(), sizeof(handles));
++    const u32 frame = gfx::current_frame();
++    const u32 epoch = gfx::resource_cache_epoch();
++    known = &knownGroups[hash % knownGroups.size()];
++    if (known->handles == hash && known->frame == frame && known->epoch == epoch && frame != UINT32_MAX) {
++      return {.textureBindGroup = known->group};
++    }
++    *known = {.handles = hash, .frame = frame, .epoch = epoch};
++  }
++
+   // Using C WGPU types instead of C++ wrappers to avoid destructor overhead
+   std::array<WGPUBindGroupEntry, MaxTextures * 2> textureEntries{};
+   for (u32 i = 0; i < MaxTextures; ++i) {
+@@ -747,9 +778,13 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
+       .entryCount = textureEntries.size(),
+       .entries = textureEntries.data(),
+   };
+-  return {
++  const GXBindGroups groups{
+       .textureBindGroup = gfx::bind_group_ref(textureBindGroupDescriptor),
+   };
++  if (known != nullptr) {
++    known->group = groups.textureBindGroup;
++  }
++  return groups;
+ }
+ 
+ void initialize() noexcept {

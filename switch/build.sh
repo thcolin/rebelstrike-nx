@@ -21,8 +21,9 @@ STAMP=build-switch/aurora.stamp
 mkdir -p build-switch
 # Red Three: extern/aurora is the submodule (encounter/aurora 377ed36). The stage is that commit with
 # Red Three's patches/aurora/*.patch, then aurora-rlnx-switch.patch: RL-NX's edits to its vendored
-# Aurora, made against Red Three's patched tree. The stamp hashes the commit and every patch.
-AURORA_TREE="$(git -C extern/aurora rev-parse HEAD | cut -c1-12)-$(cat patches/aurora/*.patch switch/patches/aurora-rlnx-switch.patch | sha1sum | cut -c1-12)"
+# Aurora, made against Red Three's patched tree, and aurora-rs-*.patch: this port's own. The stamp hashes the commit and
+# every patch.
+AURORA_TREE="$(git -C extern/aurora rev-parse HEAD | cut -c1-12)-$(cat patches/aurora/*.patch switch/patches/aurora-rlnx-switch.patch switch/patches/aurora-rs-*.patch | sha1sum | cut -c1-12)"
 INPUTS="$(cat switch/patches/aurora-switch-io-atomic.patch switch/tools/patch-aurora-dawn-status.py \
            switch/tools/patch-aurora-switch-input.py \
            switch/builder/integrate-deko.py | sha1sum | cut -c1-12)-$AURORA_TREE-$RL_NX_DEKO"
@@ -34,7 +35,7 @@ if [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" != "$INPUTS" ] || [ ! -d build-switc
   # git apply from the root of a throwaway repository: run inside the parent checkout it resolves
   # paths against that one and can skip a patch without saying so
   (cd build-switch/aurora-patched && git init -q && for p in ../../patches/aurora/*.patch \
-       ../../switch/patches/aurora-rlnx-switch.patch; do
+       ../../switch/patches/aurora-rlnx-switch.patch ../../switch/patches/aurora-rs-*.patch; do
      git apply "$p" || { echo "error: $(basename "$p") does not apply to the staged Aurora"; exit 1; }
    done && rm -rf .git) || exit 1
   # Applied with patch(1): git apply inside a checkout resolves paths against the repo root and can

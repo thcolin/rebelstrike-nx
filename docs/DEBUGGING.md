@@ -81,6 +81,11 @@ structures that keep coming up.
   with `RL_NX_ROLE_TOP=20` lists every thread's functions (role 1 FIFO, 2 render, 5 bridge).
 - A first visit to a mission is another measurement: `uber=` and `skipped=` of `[pm-gx]` and `shaders_waiting=` of `[pm-dk]`
   count the draws whose shader is missing. `switch/builder/make-shaderpack.py` builds the pack that fills them.
+- `R2_FIFO_FAST` in `config/settings.cfg` picks the shorter paths of the FIFO thread, all on by default: 0 for none, or the
+  sum of 2 (the render target's key), 4 (uniform blocks), 8 (index lists), 16 (z-freeze reference), 32 (texture groups) and
+  64 (pipelines). They are in `patches/aurora/0200` to `0205`; `switch/tools/fifo_fast_test.sh` compares each with the path it
+  replaces. To see on the console what they give: the same mission with `R2_FIFO_FAST=0` and without, then `fifo=` of
+  `[pm-thr]`.
 - The first start after a large copy to the SD card reads it ten times slower (15 s more before the first frame), which
   also shifts a scripted input. Throw that run away.
 

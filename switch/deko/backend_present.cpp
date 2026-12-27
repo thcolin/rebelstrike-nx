@@ -11,6 +11,18 @@
 // 4:3 with bars instead of the whole window (gx_bridge.cpp pictureApply)
 static std::atomic<bool> g_presentBars{false};
 extern "C" void rlPresentBars(bool on) { g_presentBars.store(on, std::memory_order_relaxed); }
+
+namespace {
+DkShader g_presentVs{}, g_presentFs{};
+} // namespace
+
+// Without these two no picture can be shown, so they load before the shader caches: a full code block then only costs
+// draws. (RogueLeaderNX, stage 157)
+void swdk::present_shaders_preload() {
+  if (!swdk::code_load(g_presentVs, present_vsh_dksh, present_vsh_dksh_size, "present vertex") ||
+      !swdk::code_load(g_presentFs, present_fsh_dksh, present_fsh_dksh_size, "present fragment"))
+    swdk::fatal("Cannot load presentation shaders");
+}
 // Presents Aurora's finished frame texture: draws it scaled to the 1280x720 swapchain image with a
 // linear filter (shaders/present_*.glsl) and queues the image for display. Called from Aurora's end of
 // frame on the render worker.
@@ -45,15 +57,7 @@ void kartpad_deko_present(WGPUTexture texture, unsigned width, unsigned height) 
     bool bars;
     uint32_t width, height;
   };
-  static DkShader vs{}, fs{};
-  static bool loaded = false;
-  if (!loaded) {
-    loaded = swdk::code_load(vs, present_vsh_dksh, present_vsh_dksh_size, "present vertex") &&
-             swdk::code_load(fs, present_fsh_dksh, present_fsh_dksh_size, "present fragment");
-    if (!loaded)
-      swdk::fatal("Cannot load presentation shaders");
-  }
-  Picture picture{t, vs, fs, g_presentBars.load(std::memory_order_relaxed), width, height};
+  Picture picture{t, g_presentVs, g_presentFs, g_presentBars.load(std::memory_order_relaxed), width, height};
   swdk::frame_present(
       [](void *data, int stage) {
         if (stage != 1)
