@@ -256,6 +256,7 @@ void setMenuTiling(bool on);    // gfx/gx_bridge.cpp: widescreen menu background
 namespace input {
 void init(bool pads);  // pads: Aurora PAD (after the window exists); false = R2_INPUT script only
 void poll();  // once per frame: Aurora pads/keyboard -> SI controller state
+void setPlayers(int ports);  // the ports of the game being played, bit n: port n + 1; 0 in the menus
 void rumble(int chan, u32 cmd);  // SI motor bits: 0 stop, 1 rumble, 2 hard stop
 bool isPlayStation(int sdlGamepadType);  // an SDL_GamepadType of a PS3 / PS4 / PS5 controller
 bool port1PlayStation();  // port 1's controller is a PlayStation one (as of the last poll; button prompts)

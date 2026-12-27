@@ -1263,6 +1263,16 @@ static bool menuLevel(u32 vtable) {
     return false;
 }
 
+// 0 in the menus and hangars, else the ports that play. Between two levels (loading), or when the pager has put one of
+// the pages away, the last answer stands.
+static int playingPorts(u32 level) {
+    static int ports = 0;
+    const u32 stage = level ? peek(level + 0x6C8) : 0, vtable = level ? peek(level) : 0;
+    const int now = level ? int(peek(level + 0x6CC) >> 24) & 3 : 0;
+    if (stage >= 1 && stage <= 5 && vtable && now) ports = menuLevel(vtable) ? 0 : now;
+    return ports;
+}
+
 // R2_WIN=<seconds>[;<seconds>...] and R2_LOSE, for tests: end the first, second, ... mission part this long into its
 // play (0 or nothing: leave that one alone; cutscenes and movies do not count). In a mission this is the scripts' own
 // "end the mission" command (0x7F4F0DF8, from the script interpreter 0x7F4F278C): byte +2 of the command says won (0),
@@ -1281,6 +1291,7 @@ static void levelFrame() {
     const u32 level = peek(kLevelPtr);
     if (level && present(level + 0x6C8))
         if (const u32 stage = rd32(level + 0x6C8); stage == 0 || stage == 6) s_end.newLevel = true;
+    input::setPlayers(playingPorts(level));
 }
 
 // A level's own call at the end of each frame of play (vtable +0xA4), the same for every mission

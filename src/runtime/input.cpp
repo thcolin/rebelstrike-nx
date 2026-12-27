@@ -52,6 +52,7 @@ struct Press {
 // CLEFT / CRIGHT: the C stick pushed fully that way (looking around in the AT-ST's cockpit)
 constexpr u32 kStickUp = 1u << 16, kStickDown = 1u << 17, kStickLeft = 1u << 18, kStickRight = 1u << 19;
 constexpr u32 kTrigL = 1u << 20, kTrigR = 1u << 21;
+constexpr u32 kOff = 1u << 26;  // OFF: no controller on that port meanwhile
 constexpr u32 kCUp = 1u << 22, kCDown = 1u << 23, kCLeft = 1u << 24, kCRight = 1u << 25;
 std::vector<Press> s_script;
 std::vector<Press> s_script2;  // R2_INPUT2: the same for port 2 (a second controller, co-op)
@@ -65,7 +66,8 @@ void parseScript(const char* s, std::vector<Press>& s_script) {
                  {"Z", 0x0010},         {"R", 0x0020},         {"L", 0x0040},         {"A", 0x0100},
                  {"B", 0x0200},         {"X", 0x0400},         {"Y", 0x0800},         {"START", 0x1000},
                  {"SUP", kStickUp},     {"SDOWN", kStickDown}, {"SLEFT", kStickLeft}, {"SRIGHT", kStickRight},
-                 {"CUP", kCUp},         {"CDOWN", kCDown},     {"CLEFT", kCLeft},     {"CRIGHT", kCRight}};
+                 {"CUP", kCUp},         {"CDOWN", kCDown},     {"CLEFT", kCLeft},     {"CRIGHT", kCRight},
+                 {"OFF", kOff}};
     while (*s) {
         char* end;
         const u64 start = strtoull(s, &end, 10);
@@ -764,6 +766,16 @@ void inputShutdown() {
     for (int i = 0; i < 200 && s_joyRunning.load() && !s_joyDone.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(2));
 }
 bool invertFlightOn() { return s_invertFlight.load(std::memory_order_relaxed); }
+// While a game is played, SDL's Switch driver keeps the place of a player whose controller goes off.
+void setPlayers(int ports) {
+    static int last = -1;
+    if (ports == last) return;
+    last = ports;
+    logf("input", "ports in play: %d", ports);
+#if defined(__SWITCH__)
+    SWITCH_SetPlayers(ports);
+#endif
+}
 void setInvertFlight(bool on) { s_invertFlight.store(on, std::memory_order_relaxed); }
 
 void rumble(int chan, u32 cmd) {
@@ -881,7 +893,10 @@ void poll() {
             if (p.button == kTrigL) trigL = std::max(trigL, p.value);
             if (p.button == kTrigR) trigR = std::max(trigR, p.value);
         }
-    if (scripted) {
+    if (scripted & kOff) {
+        st[0] = {};
+        st[0].err = PAD_ERR_NO_CONTROLLER;
+    } else if (!s_script.empty()) {
         st[0].err = PAD_ERR_NONE;
         st[0].button |= u16(scripted);
         if (scripted & kTrigL) st[0].triggerLeft = trigL;
@@ -900,7 +915,7 @@ void poll() {
         u32 b2 = 0;
         for (auto& p : s_script2)
             if (t >= p.start && t < p.start + p.frames) b2 |= p.button;
-        st[1].err = PAD_ERR_NONE;
+        st[1].err = b2 & kOff ? PAD_ERR_NO_CONTROLLER : PAD_ERR_NONE;
         st[1].button = u16(b2);
         st[1].stickX = (b2 & kStickLeft) ? -127 : (b2 & kStickRight) ? 127 : 0;
         st[1].stickY = (b2 & kStickDown) ? -127 : (b2 & kStickUp) ? 127 : 0;
@@ -926,7 +941,8 @@ void poll() {
         else if (heldFromMenu[i] && (st[i].err != PAD_ERR_NONE || (st[i].button & 0x1F7F) == 0)) heldFromMenu[i] = false;
         const bool idle = menu || heldFromMenu[i];
         if (st[i].err == PAD_ERR_NO_CONTROLLER || idle) {
-            // Port 1 always has a controller: the game asks for one otherwise.
+            // Port 1 always has a controller: the game asks for one otherwise. Rebel Strike does nothing about one that
+            // goes away in play, in either port: no pause, no message, the craft flies on straight (read and tried).
             p.connected = i == 0 || (idle && st[i].err != PAD_ERR_NO_CONTROLLER);
             p.buttons = 0x0080;
             p.stickX = p.stickY = p.substickX = p.substickY = 0x80;
