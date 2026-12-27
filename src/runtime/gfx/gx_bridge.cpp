@@ -899,6 +899,12 @@ void ensureFrame() {
 #endif
     pollEvents();
     s_inFrame = aurora_begin_frame();
+    // a deterministic run waits for its shaders: a draw is not left out while its pipeline is built
+    if (static bool blocking = false; s_inFrame && !blocking && deterministicClock()) {
+        blocking = true;
+        aur(GX_AURORA_SET_DRAWS_BLOCKING);
+        fifo::write_u8(1);
+    }
     if (s_inFrame && s_testClear) {
         aur(GX_AURORA_CLEAR);
         fifo::write_u8(0x0F);  // whole target, color, alpha, depth

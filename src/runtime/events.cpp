@@ -140,13 +140,11 @@ void raisePending() {
 // The clock moves by R2_DET_STEP time base ticks (default 1) at each loop back-edge of the game's code, where
 // g_irqPending stays raised so that every one of them reaches safepoint(), and jumps to the next event when the
 // game idles. (RL-NX's first version moved it once a presented frame: the boot, which presents nothing while it
-// waits for the DSP, never ended.) R2_DET_FRAME_MS=<ms>: a presented frame takes at least that long of the
-// guest's time, to see what the game does at 40 or 20 frames a second.
+// waits for the DSP, never ended.) A larger R2_DET_STEP is a slower processor, to see what the game does at 40 or
+// 20 frames a second.
 bool s_det = false;
 u64 s_detTb = 1;
 u64 s_detStep = 1;
-u64 s_detFrameTb = 0;   // R2_DET_FRAME_MS
-u64 s_detLastFrame = 0;
 
 std::atomic<bool> s_timerStop{false};  // RL-NX (2026-11-27): eventsShutdown, the Switch relaunch
 
@@ -187,10 +185,8 @@ void detInit() {
     s_det = v && *v && *v != '0';
     if (!s_det) return;
     if (const char* p = getenv("R2_DET_STEP")) s_detStep = std::max(1ull, strtoull(p, nullptr, 10));
-    if (const char* p = getenv("R2_DET_FRAME_MS")) s_detFrameTb = u64(atof(p) * double(kTbClock) / 1000.0);
     g_irqPending = 1;
-    logf("det", "deterministic clock: %llu ticks per loop back-edge, frames of at least %.1f ms", (unsigned long long)s_detStep,
-         double(s_detFrameTb) * 1000.0 / double(kTbClock));
+    logf("det", "deterministic clock: %llu ticks per loop back-edge", (unsigned long long)s_detStep);
 }
 
 // safepoint(): time passes. g_irqPending stays up so that the next back-edge comes here too.
@@ -208,13 +204,6 @@ bool detTick(u32 pc) {
         }
     }
     return s_detTb >= s_earliest.load(std::memory_order_relaxed);
-}
-
-// The game handed over a frame (on the game thread)
-void detAdvanceFrame() {
-    if (!s_det) return;
-    s_detTb = std::max(s_detTb, s_detLastFrame + s_detFrameTb);
-    s_detLastFrame = s_detTb;
 }
 
 #ifdef _WIN32

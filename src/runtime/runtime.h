@@ -86,9 +86,8 @@ void meterFrame(u32 frame);
 u64 guestStateHash();
 
 // R2_DETERMINISTIC=1 replaces the guest's wall clock with one its own code moves (events.cpp, detInit).
-// detTick: a loop back-edge; detAdvanceFrame: the game starts a frame.
+// detTick: a loop back-edge.
 bool detTick(u32 pc);  // (true: an event is due)
-void detAdvanceFrame();
 bool deterministicClock();
 
 // RL-NX (PERF_PLAN phase 0b-ii): the oracle test (oracle.cpp). oracleInit reads R2_ORACLE=<n>; oracleProbe is
