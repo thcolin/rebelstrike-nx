@@ -83,8 +83,8 @@ You need:
 
 - your **American** GameCube disc of Rebel Strike as an image: `.iso`, `.gcm`, `.rvz` or `.wia`. Its ID is `GLRE64`,
   which the Dolphin emulator shows in the game's properties. The European and Japanese discs do not work;
-- Docker, on Linux or macOS, with 10 GB of free space besides the disc image. The build has only been tested on a Mac
-  with an Apple processor.
+- Docker, on Linux or macOS, with 10 GB of free space besides the disc image. The build has been made on a Mac with an
+  Apple processor, where it takes about ten minutes, and on Linux with a six-core Intel one, where it takes an hour.
 
 ### 1. The tools
 
@@ -178,6 +178,8 @@ then gets three cores and runs slower. From the Album there is not enough memory
 | Row | Effect |
 |---|---|
 | FRAME RATE | shows the frame counter, on by default |
+| WIDESCREEN | true 16:9, on by default. Off: the game's own 4:3 view, with black bars at the sides |
+| 720P PICTURE | the game drawn at 720 lines, on by default. Off: its own 480 lines, less work for the Switch's GPU |
 | INVERT FLIGHT | swaps up and down on the stick while flying |
 | RUMBLE | vibration, on by default |
 | GAME LOGGING | writes more in the log |
@@ -191,7 +193,6 @@ The menu writes `config/settings.cfg`, one `NAME=VALUE` a line. You can add line
 | Line | Effect |
 |---|---|
 | `R2_LANGUAGE=fr` | text and voices in French. `de`, `es` and `it` are for the text only, the disc has no voices for them |
-| `R2_SET=skip_logos=1` | no logos at the start |
 
 If something breaks, copy `logs/log.txt` **before starting the game again**, since each start replaces it, and open an
 [issue](../../issues) with it.
