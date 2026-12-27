@@ -2834,6 +2834,7 @@ void projected2D() {
 // hle_HudElementDraw's brackets; other 2D goes to Aurora as not HUD: kept centred with the 4:3
 // layout whatever its extent (projected and screen-position sprites as before).
 // R2_HUD_EXTENT_ANYWHERE=1: the old placement (A/B).
+bool s_menuTiling = false;  // (setMenuTiling, below)
 u8 s_hud2DSent = 0;
 void hud2D(u8 op, u32 count) {
     static const bool extentAnywhere = envFlag("R2_HUD_EXTENT_ANYWHERE");
@@ -2846,6 +2847,7 @@ void hud2D(u8 op, u32 count) {
         else if (!s_hudPanelsWindow && !extentAnywhere) want = 5;
 #endif
     }
+    if (want == 5 && s_menuTiling) want = 6;  // (a page the game has slid out of its 4:3 screen stays out)
     if (want == s_hud2DSent) return;
     s_hud2DSent = want;
     static bool logged = false;
@@ -3012,7 +3014,6 @@ bool skipDraw(u8 op) {
 // which continues it seamlessly, and fades into the copy (a custom Aurora draw sampling a
 // snapshot of the EFB).
 constexpr u32 kTileRun = 8;
-bool s_menuTiling = false;
 struct TileTex {
     u64 lastFrame;
 };
@@ -4514,6 +4515,10 @@ void onCommand(const u8* p, u32 len) {
         if (wideDepth) widePictureDepthEnd();
         if (tcOutline) targetingOutlineEnd();
 #endif
+        if (s_hud2DSent == 6) {  // the copies go past the edge on purpose
+            aur(GX_AURORA_SET_HUD_2D);
+            fifo::write_u8(s_hud2DSent = 5);
+        }
         tileDraw(p, len);
         xwingDraw(p, len);
         cardFill(p, len);

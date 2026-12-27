@@ -1,0 +1,63 @@
+Subject: [PATCH] A menu's page past the edge of the 4:3 screen stays out of the wide picture
+
+---
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+index 7c03e2b..94c85f8 100644
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -158,7 +158,7 @@ extern "C" {
+  *      extent: every piece of an element by the same offset); 1: its own extent decides;
+  *      5 = off, and the draws are not part of the HUD: HUD anchoring leaves them centred with the
+  *      rest of the 4:3 layout whatever their extent (e.g. a pause screen's list at the left of its
+- *      4:3 area)
++ *      4:3 area), 6 the same in a menu: a piece past the edge of the 4:3 screen stays out of view
+  */
+ #define GX_AURORA_SET_HUD_2D 0x0048
+ 
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index eacd4e8..90efa74 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -673,6 +673,11 @@ ProjScale ortho_scale(GXVtxFmt fmt, const u8* verts, u32 vtxCount, u32 vtxSize,
+     const float tx = sScenePersp.x * (ox - proj.m0[3] + proj.m0[3] * sScenePersp.xOffset);
+     return {1.f / k, 1.f / v, 1.f, tx - ox / k, oy * (sScenePersp.y - 1.f / v)};
+   }
++  // A menu's piece past the edge of the 4:3 screen (GX_AURORA_SET_HUD_2D 6): the game keeps a page
++  // that has slid out there. The wide picture showed it at the side.
++  if (g_gxState.edge4x3 && (minX >= 0.999f || maxX <= -0.999f)) {
++    return {1.f / k, 1.f / v, 1.f, minX > 0.f ? 8.f : -8.f};
++  }
+   const float center = (minX + maxX) * 0.5f;
+   if (is_screen_sprite(prim, vtxCount)) {
+     // Rebel Strike (the projected-sprites game) sizes its engine glows and flares with the scene's
+@@ -1704,13 +1709,16 @@ void handle_aurora(ByteReader& reader) noexcept {
+     }
+   } else if (subCmd == GX_AURORA_SET_HUD_2D) {
+     const u8 mode = reader.read<u8>();
+-    const bool notHud = mode == 5;
++    const bool notHud = mode == 5 || mode == 6;
++    const bool edge4x3 = mode == 6;
+     const bool on = mode != 0 && !notHud;
+     const u8 side = mode >= 2 && mode <= 4 ? mode - 1 : 0;
+-    if (on != g_gxState.hud2D || side != g_gxState.hud2DSide || notHud != g_gxState.notHud) {
++    if (on != g_gxState.hud2D || side != g_gxState.hud2DSide || notHud != g_gxState.notHud ||
++        edge4x3 != g_gxState.edge4x3) {
+       g_gxState.hud2D = on;
+       g_gxState.hud2DSide = side;
+       g_gxState.notHud = notHud;
++      g_gxState.edge4x3 = edge4x3;
+       g_gxState.dirty |= DirtyUniform; // (the next draw decides its scales again)
+     }
+   } else if (subCmd == GX_AURORA_SET_WIDENED_ASPECTS) {
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index cb4119c..85ba79b 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -410,6 +410,7 @@ struct GXState {
+   // Widescreen: 2D that is not part of the HUD (GX_AURORA_SET_HUD_2D 5): HUD anchoring leaves it
+   // where plain 2D goes, whatever its extent.
+   bool notHud = false;
++  bool edge4x3 = false; // GX_AURORA_SET_HUD_2D 6: 2D past the 4:3 screen's edge stays out of view
+   // GX_AURORA_SET_SCREEN_SPACE_2D: orthographic draws in the target's own screen space
+   bool screenSpace2D = false;
+   // GX_AURORA_SET_FILL_SCREEN: draws stretched out to the target's edges, and the NDC shift
