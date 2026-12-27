@@ -7,7 +7,7 @@ components below in it. An `.nro` also holds the game's code, so it must not be 
 
 | Project | What comes from it | License text |
 |---|---|---|
-| [Red Three](https://github.com/TypingTurtle/red_three) by TypingTurtle, commit `ecd5b92`, itself made from [Red Two](https://github.com/gminustwo/red_two) by gminustwo | The recompiler (`src/recompiler/`), the runtime (`src/runtime/`), `config/`, `patches/aurora/`, `tools/`, `android/`, `res/`, and the documents about them. It was imported in one commit; its own history is in its repository | MIT, [`LICENSE.red_three`](LICENSE.red_three) |
+| [Red Three](https://github.com/TypingTurtle/red_three) by TypingTurtle, commit `ecd5b92`, itself made from [Red Two](https://github.com/gminustwo/red_two) by gminustwo | The recompiler (`src/recompiler/`), the runtime (`src/runtime/`), `config/`, `patches/aurora/`, `tools/`, `android/`, `res/`, and the documents about them. It was imported in one commit; its own history is in its repository. Later fixes come from its release 0.3.2 (`8e4bf49`), each commit naming the one it takes | MIT, [`LICENSE.red_three`](LICENSE.red_three) |
 | [RogueLeaderNX](https://github.com/digdat0/RogueLeaderNX) by digdat0, commit `ef8450d` | The Switch code (`switch/`) and the changes it needs in `src/`, imported in one commit. Later changes come from its v1.0.3, one commit each: [docs/rogueleader-nx-1.0.3.md](docs/rogueleader-nx-1.0.3.md) | GPL-3.0 for the Switch code, [`LICENSE`](LICENSE); the parts below keep their own |
 
 Inside `switch/`, RogueLeaderNX itself takes from:

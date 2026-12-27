@@ -9,6 +9,13 @@ structures that keep coming up.
   GPU; `tools/headless/mission.sh <name> <secs> <dantooine|destrillion|dubrillion> [ENV=...]` goes
   from boot straight into a mission. Log: `$R2_GAME/runs/<name>.log`; frame dumps and other files
   in `runs/<name>.user/logs/`.
+- On this port, `docker build -t rebelstrike-linux tools/docker` makes an image with all the Linux build needs
+  (`tools/build_linux.sh --config Release -DR2_GAME=GLRE64 -DR2_GEN_OPT=-O1 -DR2_EXTRA_CODE=<folder>`, the folder written by
+  `tools/extract_resource_code.py <disc> <folder>`; `-O1` compiles the game's code in minutes). With `/dev/dri` in the container
+  it draws on an Intel or AMD GPU.
+- `R2_DETERMINISTIC=1`: the guest's clock follows its own code, not the host's. Two runs of a script give the same pictures,
+  byte for byte, as fast as the machine allows, and no draw waits for its shader. `R2_QUIT_AFTER=<s>` ends the run,
+  `R2_WIN=<s>;<s>...` wins each part of a mission after so many seconds of play, `R2_DET_STEP` makes a slower processor.
 - Automated runs ignore `settings.ini`: they play at 4:3 with default settings. Override with
   `R2_SET="aspect=1;wide_culling=0"` and the like.
 - Log timestamps are wall-clock seconds and stretch when the machine is busy; `R2_INPUT` times are
