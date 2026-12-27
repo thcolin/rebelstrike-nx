@@ -1,0 +1,63 @@
+diff --git a/lib/fifo_fast.hpp b/lib/fifo_fast.hpp
+index e3795f2..f6c8fe9 100644
+--- a/lib/fifo_fast.hpp
++++ b/lib/fifo_fast.hpp
+@@ -12,6 +12,7 @@ enum FifoFast : uint32_t {
+   FastUniform = 4,   // a uniform block is put together without growth checks, its lights normalized when they change,
+                      // and the last one is used again when nothing in it did
+   FastIndices = 8,   // index lists are written in one pass
++  FastZFreeze = 16,  // a draw merged into the last one leaves only its vertices as the z-freeze reference
+ };
+ 
+ inline bool fifo_fast(FifoFast path) noexcept {
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index ffd01e8..47219be 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -848,6 +848,9 @@ struct ZFreezeRef {
+   std::array<u8, 3 * 256> verts{};
+   Mat3x4<float> mtx[3];
+   Mat4x4<float> proj; // as the vertex shader gets it
++  GXVtxFmt fmt = GX_MAX_VTXFMT;
++  // the state here, all but the vertices, is the one GXState::dirty counts changes from; noted: it is this draw's
++  bool current = false, noted = false;
+   double depthBase = 0.0, depthRange = 1.0;
+   gfx::Viewport vp;
+ };
+@@ -867,6 +870,20 @@ Mat4x4<float> shader_projection() noexcept {
+ 
+ void note_zfreeze_reference(GXVtxFmt fmt, const u8* lastVerts, u32 vtxSize) noexcept {
+   auto& z = sZRef;
++  z.noted = true;
++  // (a change of the viewport's top alone is not in dirty)
++  if (fifo_fast(FastZFreeze) && z.current && z.pending && g_gxState.dirty == 0 && z.fmt == fmt && z.vtxSize == vtxSize &&
++      z.vp == g_gxState.renderViewport) {
++    std::memcpy(z.verts.data(), lastVerts, 3 * vtxSize);
++    if (z.layout.mtxIdxOffset >= 0) {
++      for (u32 i = 0; i < 3; ++i) {
++        z.mtx[i] = position_matrix(vertex_matrix(z.layout, z.verts.data() + i * vtxSize));
++      }
++    }
++    return;
++  }
++  z.fmt = fmt;
++  z.current = false; // until the draw it came with clears dirty
+   z.layout = pos_layout(fmt);
+   if (!z.layout.valid || 3 * vtxSize > z.verts.size()) {
+     z.pending = false;
+@@ -1297,6 +1314,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
+   immediates.fogRangeBase = cache.fogRange.offset / sizeof(u32);
+ 
+   state.dirty &= ~DirtyImmediates;
++  sZRef.current = sZRef.noted;
+ 
+   uint32_t instanceCount = 1;
+   if (prim == GX_LINES) {
+@@ -1367,6 +1385,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+     return;
+   }
+ 
++  sZRef.noted = false;
+   const u8* verts = reader.data() + reader.offset();
+   // A draw with nothing changed since the previous one (glyphs of a text, pieces of an element)
+   // keeps its widescreen scales: no per-draw work, and an element moves as one.
