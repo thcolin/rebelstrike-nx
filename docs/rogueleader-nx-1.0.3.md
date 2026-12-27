@@ -4,8 +4,7 @@ This port's Switch code comes from [RogueLeaderNX](https://github.com/digdat0/Ro
 (v0.1.0). Its v1.0.3 (`a1bff94`, 26 December 2026) is 25 commits further and runs Rogue Leader at 59 to 60 fps in real
 16:9. This page lists what changed there, whether it applies to Rebel Strike, and what was taken.
 
-Nothing on this page has been measured on the console with Rebel Strike. A gain marked "estimated" comes with its
-calculation. File names without a repository are RogueLeaderNX's; "stage" is the name its author gives a step.
+No gain on this page has been measured on the console with Rebel Strike. Each is estimated, with its calculation. File names without a repository are RogueLeaderNX's; "stage" is the name its author gives a step.
 
 ## Where the time goes here
 
@@ -30,21 +29,26 @@ The sampling profiler's files of these runs are not used here, only the logs.
 
 ## Ideas, by expected gain on the FIFO thread
 
-| # | Idea there | Applies here? | Aims at | Proof without the console | Gain, estimated |
+"In" means taken here, each as one commit, after the version measured above. The setting is the bit of `R2_FIFO_FAST` in
+`config/settings.cfg`: all are on by default, `R2_FIFO_FAST=0` brings every old path back. Gains add up at best; they are
+estimated for the heavy flight above.
+
+| # | Idea there | Here | Aims at | Proof without the console | Gain, estimated |
 |---|---|---|---|---|---|
-| 1 | Terrain tiles as instances: one packet for a list of tiles, one draw per texture (`tile_packet.hpp`, stage 173, `2129ff0`) | Probably. Rebel Strike's `0x8003F6F4`, `0x8003F804`, `0x8003F8B4` and `0x8003F934` write the same kind of grid: strips whose vertices are `first + row * step + column`. How many tiles a frame holds is not known | Merged and unmerged draws of landscape missions | Same picture on Linux, but it needs new shaders, so also a new shader pack | Large where there is ground, not calculated. Not started |
-| 2 | An array is sent once at the size it needed before, not again at each growth (stages 121, 137, 167; `gx_bridge.cpp`, `sendArray`) | Yes, same code: sizes double from 256 bytes, each growth sends the array again from its start and stops the current merge | About 1,400 array sends and 2.7 MiB a frame over Yavin | The bridge's own function on random draws: the array Aurora holds always covers the largest index | 0.4 to 2 ms: rounding to a power of two alone is a quarter of the bytes; the rest depends on how many sends are growths |
-| 3 | Uniform blocks: lights normalized once, matrices copied as blocks, an unchanged block reused (stages 38, 64, 106, 131, 132; `shader_info.cpp`) | Yes, same code. Each unmerged draw does eight square roots and 24 divisions in double precision when lit | `fill_uniform`, first in the FIFO profile | Same bytes, old and new code, on random states | 0.5 to 2 ms: up to 0.9 µs less for each of 2,400 draws |
-| 4 | The render target's key is not hashed again for each draw (stage 122; `frame_packet.hpp`) | Yes, same code: one streaming XXH3 for each unmerged draw | Unmerged draws | Same key on every layout | 0.3 to 0.6 ms: 0.15 to 0.25 µs for each of 2,400 draws |
-| 5 | Texture and sampler sets found without hashing their descriptors (stages 122, 126, 133; `resource_cache.cpp`, `direct.cpp`) | The idea yes. The code replaces bind groups all the way to deko3d | `build_bind_groups`, `sampler_ref` | Same group for the same textures, on random binds | 0.3 to 1 ms |
-| 6 | Index lists written in one pass (stages 29, 107; `write_idx_direct`) | Yes, same code: a capacity check for each index | Merged draws | Same bytes for each primitive and size | 0.2 to 0.4 ms: about 60,000 vertices, 6 cycles less each |
-| 7 | The z-freeze reference triangle is not copied for each draw (stages 152, 167, 168; `command_processor.cpp`) | Yes, same code. Their version marks draws in the bridge; the FIFO thread alone can see that nothing changed since the last draw | All draws with triangles | Same plane, old and new code | 0.2 to 0.4 ms: 1.0 ms there at 1020 MHz with the NBT cache |
-| 8 | A pass's list of draws keeps its memory from one frame to the next (stages 121, 127, 134; `frame_packet.hpp`) | Yes, same code: 2,048 draws reserved for each pass, moved each time the list grows | `memmove` | Same list; counts of allocations | 0.1 to 0.3 ms in passes over 2,048 draws |
-| 9 | Register writes that change nothing are dropped before the FIFO thread (stages 175, 190; `native_translator.hpp`) | The idea yes, the code no: it sits on their native queue between bridge and FIFO, which this port does not have | Command decoding | Same state after a recorded stream | 0.3 to 0.8 ms. Not started |
-| 10 | Matrices in a pool, two views of the uniform block (stages 137, 148, 156; `shader.cpp`) | Yes, but every shader changes, so every shader pack too | Uniform copies | Pictures on Linux | About 1 ms over idea 3. Not started |
-| 11 | An array already sent in this frame is not sent again (stage 121, `push_storage_dedup`) | Not as it is: it compares three samples of 8 bytes, and Rebel Strike moves vertices on the CPU. A wrong hit draws old geometry | Array bytes | Cannot be proven exact | Not taken |
-| 12 | A display copy that clears hands over the frame's image instead of copying it (`R2_EFB_SWAP`, stage 173) | Perhaps, the GPU is not the limit | GPU | Pictures on Linux | None on the FIFO thread |
-| 13 | Aurora and the deko3d layer at `-O3 -fno-semantic-interposition`, then Clang with a profile (stages 168, 173) | The flags yes. The profile needs a console or their PC program | Everything in Aurora | The program links, no function is defined twice | Not measurable there: "no measurable frame gain" for the flags |
+| 1 | Terrain tiles as records: one packet for a list of tiles, one draw per texture (`tile_packet.hpp`, stage 173, `2129ff0`) | **Not started.** Probably applies: Rebel Strike's `0x8003F6F4`, `0x8003F804`, `0x8003F8B4` and `0x8003F934` write the same kind of grid, strips whose vertices are `first + row * step + column` | Merged and unmerged draws of missions with ground | Pictures on Linux. It needs new shaders, so a new shader pack too | Not calculated: how many tiles a frame holds is not known. The author put 1.5 to 2 ms on his own |
+| 2 | A pipeline already built is found by one hash (stages 101, 120, 124, 165; `pipeline_cache.cpp`) | **In**, 64 | A change of material hashed a 2,776-byte state twice and copied it four times, once into an allocated function object; then all of it again for the ubershader's | Same references and same cache contents while a worker builds, 400,000 random states | 2 to 5 ms: on the build machine a change falls from 5.5 to 1.1 µs under a halved clock quota. Taken as 3 µs here, for 800 to 1,700 of the 2,400 draws |
+| 3 | An array is sent once at the size it needed before (stages 121, 137, 167; `gx_bridge.cpp`, `sendArray`) | **In**, 1 | Sizes doubled from 256 bytes; each growth sent the array again from its start and ended the current merge. About 1,400 sends and 2.7 MiB a frame | The array sent always covers the draw, on random models. `R2_ARRAY_CHECK=1` counts vertices that changed after they were sent | 0.4 to 2 ms: rounding to a power of two alone is a quarter of the bytes; the rest depends on how many sends are growths |
+| 4 | Uniform blocks: lights normalized once, no growth checks, an unchanged block used again (stages 38, 64, 131, 132; `shader_info.cpp`) | **In**, 4 | `fill_uniform`, first in the FIFO profile of 26 December: eight square roots and 24 divisions in double precision for each lit draw | Same bytes on 300,000 random states | 0.5 to 2 ms: up to 0.9 µs for each of 2,400 draws |
+| 5 | Texture and sampler sets found without hashing their descriptors (stages 122, 126; `resource_cache.cpp`) | **In**, 32, within one frame. Not their retention of groups for 240 frames: groups keep their textures alive, a film would fill the memory | `build_bind_groups`, `sampler_ref` | Same group as asked for in full, 370,000 random binds, with expiry and textures freed | 0.3 to 1 ms |
+| 6 | The render target's key is not hashed for each draw (stage 122; `frame_packet.hpp`) | **In**, 2 | One streaming XXH3 for each unmerged draw | Same key on 400,000 layouts | 0.3 to 0.6 ms: 0.15 to 0.25 µs for each of 2,400 draws |
+| 7 | Index lists written in one pass (stages 29, 107) | **In**, 8 | A capacity check for each index of the merged draws | Same draws and indices from a random command stream | 0.2 to 0.4 ms: about 60,000 vertices, 6 cycles less each |
+| 8 | The z-freeze reference is not copied whole for each draw (stages 152, 167, 168) | **In**, 16. Theirs marks draws in the bridge; here the FIFO thread sees that nothing changed since the last draw | Every draw with triangles | Same planes from the same stream | 0.2 to 0.4 ms: 1.0 ms there at 1020 MHz with the NBT cache |
+| 9 | Register writes that change nothing are dropped before the FIFO thread (stages 175, 190; `native_translator.hpp`) | **Not started.** The code sits on their own queue between bridge and FIFO, which this port does not have | Command decoding | Same state after a recorded stream | 0.3 to 0.8 ms |
+| 10 | Matrices in a pool, two views of the uniform block (stages 137, 148, 156; `shader.cpp`) | **Not started.** Every shader changes, so every shader pack too. One of his GPU faults points at this pool | Uniform copies | Pictures on Linux | About 1 ms on top of 4 |
+| 11 | A pass's list of draws keeps its memory (stages 121, 127, 134) | **Not taken**: small, and the largest pass is only sometimes over the 2,048 draws reserved | `memmove` | | 0.1 to 0.3 ms |
+| 12 | An array already sent in this frame is not sent again (stage 121, `push_storage_dedup`) | **Not taken**: it compares three samples of 8 bytes, and Rebel Strike moves vertices on the CPU. A wrong hit draws old geometry | Array bytes | Cannot be proven exact | |
+| 13 | A display copy that clears hands over the frame's image (`R2_EFB_SWAP`, stage 173) | **Not taken**: the GPU is not the limit | GPU | Pictures on Linux | None on the FIFO thread |
+| 14 | Aurora and the deko3d layer at `-O3 -fno-semantic-interposition`, then Clang with a profile (stages 168, 173) | **Not taken.** The flags gave him "no measurable frame gain"; the profile needs a console or his PC program | Everything in Aurora | The program links | |
 
 What does not help the limit of this port:
 
@@ -65,21 +69,22 @@ What does not help the limit of this port:
 
 | Fault | Fix there | Here |
 |---|---|---|
-| The GPU driver does not take a submission in time (2348-0006) and deko3d ends the program. Seen at a level start; the next version logged 49 such timeouts in 16 minutes, all taken after 1 to 9 tries | Stage 177, `submit_retry.h`, `2129ff0` | Exists: same wrapper |
-| Shader memory full, never freed. The present shaders load last, and failing to load them ends the program | Stage 157: 64 MiB, present shaders first, `bc57ee0` | Exists, but far: 48 MiB here, of which a pack of 5,023 shaders takes 28.4 MiB. Taken: the present shaders first. A full memory then only costs draws |
-| Image memory grows by blocks of 32 MiB; deko3d ends the program when one does not fit | Stages 171 and 177: smaller blocks, 48 MiB kept free, texture caches emptied, `2129ff0` | Exists. The logs show 191 to 276 MiB never used after a few minutes |
-| A pixel capture that times out frees its buffer twice | `ce23569`, `device.cpp` | Exists, only with the capture options |
-| A stored pipeline with a texture coordinate source of 21 ends the program in the shader worker | `cache_validation.hpp`, `ce23569` | Exists. Never seen here |
-| An 18 ms stop every 30 s: the heap report visits every block with the heap locked | Stage 190, `d9d299d` | Exists |
-| A GPU that stops for 10 s: the frame's memory was reused while the GPU still read it. Now the program ends with a message | `ce23569`, `memory.cpp` | Exists. Not taken: it turns a possible wrong picture into a certain stop |
+| The GPU driver does not take a submission in time (2348-0006) and deko3d ends the program. Seen at a level start; the next version logged 49 such timeouts in 16 minutes, all taken after 1 to 9 tries | Stage 177, `submit_retry.h`, `2129ff0` | Existed. **In**: the kickoff is made again for up to ten seconds, unless the channel reports an error. `switch/tools/submit_retry_test.cpp` |
+| Shader memory full, never freed. The present shaders load last, and failing to load them ends the program | Stage 157: 64 MiB, present shaders first, `bc57ee0` | Existed, but far: 48 MiB here, of which a pack of 5,023 shaders takes 28.4. **In**: the present shaders first. A full memory then only costs draws |
+| Image memory grows by blocks of 32 MiB; deko3d ends the program when one does not fit | Stages 171 and 177: smaller blocks, 48 MiB kept free, texture caches emptied, `2129ff0` | Existed. The logs show 191 to 276 MiB never used after a few minutes, so it is far too, until something larger is drawn. **In**: `switch/deko/image_chunk.h`, with its test. Not taken: the 16 MiB kept back for `operator new` |
+| A pixel capture that times out frees its buffer twice | `ce23569`, `device.cpp` | Existed, only with the capture options. **In** |
+| A stored pipeline with a texture coordinate source of 21 ends the program in the shader worker | `cache_validation.hpp`, `ce23569` | Exists. Not taken: every pipeline of our lists has been compiled, and a check that refuses a good one costs a shader |
+| An 18 ms stop every 30 s: the heap report visits every block with the heap locked | Stage 190, `d9d299d` | Existed. **In**: every five minutes |
+| A GPU that stops for 10 s: the frame's memory was reused while the GPU still read it. Now the program ends with a message | `ce23569`, `memory.cpp` | Exists. **Not taken**: it turns a possible wrong picture into a certain stop |
 | Upload memory reused after 2 ms while the GPU reads it | Stage 172 waits 250 ms | Already fixed here, with a wait for the fence |
-| `abort` ended the program as if the player had quit, without a report | `ce23569`, `clang_tls_switch.c` | Exists. Not taken: it can only be tried on a console |
-| Two draw dones between two looks of the game thread become one; the game waits for ever when leaving a level | Stage 134, `peFinishPending`, `0f8997b` | `src/runtime/hw/hw.cpp` already raises them one at a time, but `gxGpPoll` still counts several as one. Delivering each was tried on the console on 1 December for another freeze and changed nothing |
+| `abort` ended the program as if the player had quit, without a report | `ce23569`, `clang_tls_switch.c` | Exists. **Not taken**: it can only be tried on a console |
+| Two draw dones between two looks of the game thread become one; the game waits for ever when leaving a level | Stage 134, `peFinishPending`, `0f8997b` | `src/runtime/hw/hw.cpp` already raises them one at a time, but `gxGpPoll` still counts several as one. **Not taken**: delivering each was tried on the console on 1 December, for another freeze, and changed nothing. It is the first thing to look at if a level freezes when it is left |
 | The list of texture sets moved while the render worker read it (`StableList`, stage 173) | `2129ff0` | Does not exist here: the list came with stage 133. The lists this port shares between the two threads are `std::deque`, whose elements stay in place |
 | Flashing ground: matrix copies of 12 words when the game sent 4 or 8 | Stage 175 | Does not exist here: the fault came with stage 103 |
 | Level files damaged in memory | Stage 182, `resource_repair.h` | Seen there only with fastmem's paged memory. Rebel Strike's memory is flat |
+| Five upload buffers with two generations each, 939 MiB here, the largest use of memory | Stage 177: four, 214 MiB less | Exists. **Not taken**: only a console shows whether the GPU has finished with a buffer when its turn comes |
 | Pictures of films kept for minutes in the texture cache | Stages 170 and 171, own 24 MiB cache | Same code, but the logs show image memory steady at 208 MiB |
-| The game never sees that the console was docked or undocked: `appletGetOperationMode` is only renewed by `appletMainLoop` | Stage 192, `rlnxDockedPoll`, `a1bff94` | Exists, see below |
+| The game never sees that the console was docked or undocked: `appletGetOperationMode` is only renewed by `appletMainLoop` | Stage 192, `rlnxDockedPoll`, `a1bff94` | Exists, see below. **Not taken**: the port always gives the console a 720p picture, and another branch works on that |
 
 ## Traps for 16:9 and 720p
 
