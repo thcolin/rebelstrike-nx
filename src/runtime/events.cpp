@@ -141,10 +141,10 @@ void raisePending() {
 // g_irqPending stays raised so that every one of them reaches safepoint(), and jumps to the next event when the
 // game idles. (RL-NX's first version moved it once a presented frame: the boot, which presents nothing while it
 // waits for the DSP, never ended.) A larger R2_DET_STEP is a slower processor, to see what the game does at 40 or
-// 20 frames a second.
+// 20 frames a second; R2_DET_STEP=1;<seconds>:<n> slows it from then on, so that the menus go as in the other runs.
 bool s_det = false;
 u64 s_detTb = 1;
-u64 s_detStep = 1;
+u64 s_detStep = 1, s_detStep2 = 0, s_detStep2At = ~0ull;
 
 std::atomic<bool> s_timerStop{false};  // RL-NX (2026-11-27): eventsShutdown, the Switch relaunch
 
@@ -184,7 +184,14 @@ void detInit() {
     const char* v = getenv("R2_DETERMINISTIC");
     s_det = v && *v && *v != '0';
     if (!s_det) return;
-    if (const char* p = getenv("R2_DET_STEP")) s_detStep = std::max(1ull, strtoull(p, nullptr, 10));
+    if (const char* p = getenv("R2_DET_STEP")) {
+        char* end;
+        s_detStep = std::max(1ull, strtoull(p, &end, 10));
+        if (*end == ';') {
+            const double at = strtod(end + 1, &end);
+            if (*end == ':') s_detStep2 = std::max(1ull, strtoull(end + 1, nullptr, 10)), s_detStep2At = u64(at * double(kTbClock));
+        }
+    }
     g_irqPending = 1;
     logf("det", "deterministic clock: %llu ticks per loop back-edge", (unsigned long long)s_detStep);
 }
@@ -192,6 +199,10 @@ void detInit() {
 // safepoint(): time passes. g_irqPending stays up so that the next back-edge comes here too.
 bool detTick(u32 pc) {
     s_detTb += s_detStep;
+    if (s_detTb >= s_detStep2At) [[unlikely]] {
+        s_detStep = s_detStep2, s_detStep2At = ~0ull;
+        logf("det", "now %llu ticks per loop back-edge", (unsigned long long)s_detStep);
+    }
     if (static const bool prof = envFlag("R2_DET_PROF"); prof) [[unlikely]] {  // which loops the time goes to
         static std::unordered_map<u32, u64> hist;
         static u64 n = 0;

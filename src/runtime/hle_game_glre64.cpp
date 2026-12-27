@@ -2,6 +2,7 @@
 // (hle_ViewportAspect), the hold-to-skip for cutscenes and the passcode unlocks (unlocks::,
 // below). Rogue Leader's other cheats (invincibility, infinite bombs, ...) are not here yet.
 #include "funcs.h"
+#include "gyro.h"
 #include "runtime.h"
 #include "savestate.h"
 #include "settings.h"
@@ -10,10 +11,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <vector>
 
 namespace rt {
 
@@ -125,6 +128,7 @@ static void skipNoFade();
 
 static void unlocksFrame();  // (below)
 static void hangarFrame();
+static void levelFrame();
 
 // Widescreen: the HUD's corner pieces at the screen's edges (settings hud_edges, as Rogue
 // Leader's flight HUD: hle_game_gswe64.cpp). The HUD's 4:3 panels - radar, weapon box, shield
@@ -316,6 +320,7 @@ void hleFrame() {
     unlocksFrame();
     hangarFrame();
     hudEdgesFrame();
+    levelFrame();
     static const bool off = envFlag("R2_NO_HOLD_SKIP");
     if (off) return;
     skipNoFade();  // (also once the skip itself has stopped: the transition can come later)
@@ -1256,7 +1261,169 @@ static void pauseEventUpdate(Ctx& c, const char* what) {
 static void hle_TextPauseUpdate(Ctx& c) { pauseEventUpdate<0x158, f_7F383450>(c, "text"); }
 static void hle_ObjectPauseUpdate(Ctx& c) { pauseEventUpdate<0x164, f_7F3854B0>(c, "object"); }
 
+// --- The level being played ---------------------------------------------------------------------
+// The main loop (0x7F20044C) builds one level object at a time, at r13 - 0x7F98: the front end, a hangar or a mission.
+// Its vtable tells which (+0 -> LEVEL_frontend 0x7F73C858, LEVELhangar and its four children), +4 is the scene playing
+// (0x7F38EF08), +0x6C8 how far its loop is (1-5 while its frames run, 6 once it is over), +0x6CC the ports of its
+// players, bit n: port n + 1, which the game reads to skip a cutscene (0x7F37F264): 3 in co-op and versus. These run in
+// the retrace interrupt, so only pages the game has in memory are read (peek: 0 for the others).
+constexpr u32 kR13 = 0x800A88A0u, kLevelPtr = kR13 - 0x7F98u, kPlayersPtr = kR13 - 30988u;
+constexpr u32 kPauseBits = 0x7F814ED4u;  // the main loop stops the game's time while either of the low two is set
+
+static bool present(u32 a) { return isVm(a) ? vmMapped(a) : a - 0x80000000u < kMem1Size; }
+static u32 peek(u32 a) { return present(a) ? rd32(a) : 0; }
+
+static bool menuLevel(u32 vtable) {
+    for (u32 v : {0x7F73C858u, 0x7F748320u, 0x7F748B20u, 0x7F748D90u, 0x7F749010u, 0x7F749288u})
+        if (vtable == v) return true;
+    return false;
+}
+
+// 0 in the menus and hangars, else the ports that play. Between two levels (loading), or when the pager has put one of
+// the pages away, the last answer stands.
+static int playingPorts(u32 level) {
+    static int ports = 0;
+    const u32 stage = level ? peek(level + 0x6C8) : 0, vtable = level ? peek(level) : 0;
+    const int now = level ? int(peek(level + 0x6CC) >> 24) & 3 : 0;
+    if (stage >= 1 && stage <= 5 && vtable && now) ports = menuLevel(vtable) ? 0 : now;
+    return ports;
+}
+
+static bool flyingType(u32 type) {
+    switch (type) {
+    case 0x7F44AE60u:  // A-wing
+    case 0x7F44DB70u:  // B-wing
+    case 0x7F44F670u:  // cloud car
+    case 0x7F45166Cu:  // Imperial shuttle
+    case 0x7F488BA0u:  // Jedi starfighter
+    case 0x7F458EE4u:  // Millennium Falcon
+    case 0x7F458F78u:  // Millennium Falcon, small
+    case 0x7F45F32Cu:  // Naboo starfighter
+    case 0x7F461654u:  // T-16 Skyhopper
+    case 0x7F463EE4u:  // Slave I
+    case 0x7F463F78u:  // Slave I, Episode II
+    case 0x7F47F89Cu:  // snowspeeder
+    case 0x7F469260u:  // TIE Bomber
+    case 0x7F46C9E0u:  // TIE Fighter
+    case 0x7F46B1C4u:  // TIE Hunter
+    case 0x7F4677ECu:  // TIE Interceptor
+    case 0x7F46E0E0u:  // TIE Advanced
+    case 0x7F4483CCu:  // X-wing
+    case 0x7F465F1Cu:  // Y-wing
+        return true;
+    }
+    return false;
+}
+
+// The craft of a player (the player manager at r13 - 30988: 0x26E8 bytes a player, +0 his object), when it is one whose
+// stick pitches it. The object's vtable (+0x68C) starts with its class's type function; these are the OBJ*Player classes
+// of the flying craft. Left out: on foot, the tauntaun, AT-ST, AT-PT, the turrets, and the speeders that hug the ground.
+static bool playerFlies(u32 port) {
+    const u32 players = peek(kPlayersPtr), object = players ? peek(players + port * 0x26E8u) : 0;
+    const u32 vtable = object ? peek(object + 0x68C) : 0, type = vtable ? peek(vtable + 4) : 0;
+    static bool last[2] = {};
+    if (!type) return last[port];  // (a page the pager has put away)
+    return last[port] = flyingType(type);
+}
+
+// R2_WIN=<seconds>[;<seconds>...] and R2_LOSE, for tests: end the first, second, ... mission part this long into its
+// play (0 or nothing: leave that one alone; cutscenes and movies do not count). In a mission this is the scripts' own
+// "end the mission" command (0x7F4F0DF8, from the script interpreter 0x7F4F278C): byte +2 of the command says won (0),
+// won and no further part (2) or lost, byte +3 why, which the menus read. In versus the player's score is taken to the
+// target, or the clock to its end, and the match's own check (0x7F2B1F18) finds it: player 1 wins, or player 2.
+static struct {
+    std::vector<double> at[2];  // win, lose
+    size_t part = 0;      // from 1 once play has started
+    bool newLevel = true;  // (levelFrame: a level was built or ended since)
+    double played = 0;
+    u64 last = 0;
+    int due = -1;  // 0 win, 1 lose
+} s_end;
+
+static void levelFrame() {
+    const u32 level = peek(kLevelPtr);
+    const int ports = playingPorts(level);
+    if (level && present(level + 0x6C8))
+        if (const u32 stage = rd32(level + 0x6C8); stage == 0 || stage == 6) s_end.newLevel = true;
+    input::setPlayers(ports);
+    const bool steering = ports && level && !s_skip && peek(level + 4) == 0 && !(peek(kPauseBits) & 3);
+    int flying = 0;
+    for (u32 p = 0; steering && p < 2; p++)
+        if ((ports >> p) & 1 && playerFlies(p)) flying |= 1 << p;
+    gyro::setFlight(flying & 1, flying & 2);
+    static int logged = -1;
+    if (flying != logged) logf("level", "players flying: %d", logged = flying);
+}
+
+// A level's own call at the end of each frame of play (vtable +0xA4), the same for every mission
+static void hle_LevelManager(Ctx& c) {
+    const u32 level = c.r[3], lr = c.lr;
+    auto& e = s_end;
+    const u64 now = tbNow();
+    const bool play = lr == 0x7F200890u && !menuLevel(rd32(level)) && rd32(level + 4) == 0 && !(rd32(kPauseBits) & 3);
+    if (play) {
+        if (e.newLevel) {
+            e.newLevel = false;
+            e.played = 0;
+            e.due = -1;
+            logf("level", "part %zu: play starts (vtable %08X)", ++e.part, rd32(level));
+        }
+        const double before = e.played;
+        e.played += std::clamp(double(now - e.last) / double(kTbClock), 1e-6, 0.25);
+        for (int k = 0; k < 2; k++)
+            if (e.part <= e.at[k].size())
+                if (const double at = e.at[k][e.part - 1]; at > 0 && before < at && e.played >= at) e.due = k;
+    }
+    e.last = now;
+    if (play && e.due >= 0 && !rd32(kR13 - 27544u)) {  // (r13 - 27544: the level again when it is a versus one)
+        const u32 sp = c.r[1];
+        c.r[1] = sp - 0x20;
+        wr32(c.r[1], sp);
+        wr32(c.r[1] + 8, e.due ? 0x000001FFu : 0u);  // (255: as a player out of lives, 0x7F4B2594)
+        c.r[3] = c.r[1] + 8;
+        logf("level", "part %zu: %s after %.1f s (0x7F4F0DF8)", e.part, e.due ? "lost" : "won", e.played);
+        e.due = -1;
+        f_7F4F0DF8(c);
+        c.r[1] = sp;
+        c.r[3] = level;
+        c.lr = lr;
+    }
+    f_7F315E14(c);
+}
+
+// The versus score board's frame (object r3: +0x160 the two scores, +0x170 the target or 0, +0x174 the seconds left)
+static void hle_VersusFrame(Ctx& c) {
+    if (s_end.due >= 0) {
+        const u32 board = c.r[3], winner = u32(s_end.due), scores = board + 0x160;
+        const s32 target = s32(rd32(board + 0x170));
+        const float left = std::bit_cast<float>(rd32(board + 0x174));
+        logf("level", "part %zu: player %u wins (scores %d %d, target %d, %.1f s left)", s_end.part, winner + 1,
+             s32(rd32(scores)), s32(rd32(scores + 4)), target, left);
+        s_end.due = -1;
+        if (target > 0) wr32(scores + 4 * winner, u32(target));
+        else wr32(scores + 4 * winner, rd32(scores + 4 * (winner ^ 1)) + 1);
+        if (target <= 0 && left > 0) wr32(board + 0x174, std::bit_cast<u32>(1e-6f));
+        if (target <= 0 && !(left > 0)) logf("level", "no target and no clock (a race): this match goes on");
+    }
+    f_7F2B1F18(c);
+}
+
+static void endInit() {
+    const char* env[2] = {getenv("R2_WIN"), getenv("R2_LOSE")};
+    for (int k = 0; k < 2; k++)
+        for (const char* s = env[k]; s && *s;) {
+            char* end;
+            s_end.at[k].push_back(strtod(s, &end));
+            s = strchr(end, ';');
+            if (s) s++;
+        }
+    if (s_end.at[0].empty() && s_end.at[1].empty()) return;
+    replaceFn(0x7F315E14u, hle_LevelManager);
+    replaceFn(0x7F2B1F18u, hle_VersusFrame);
+}
+
 void hleInit() {
+    endInit();
     replaceFn(0x7F3E80A0u, hle_StreamReadDone);
     replaceFn(0x7F316454u, hle_ProgressLoad);
     replaceFn(0x7F383450u, hle_TextPauseUpdate);    // (the scene's pause events: indirect calls)

@@ -26,6 +26,39 @@ structures that keep coming up.
 - Frame dumps: `gx_frame_<n>.png` is the game's picture as rendered, `_screen.png` the same
   stretched as the screen shows it, `_efb<i>.png` each whole EFB read back, `.txt` every command.
 
+- `R2_WIN=<s>[;<s>...]` / `R2_LOSE` end the first, second, ... mission part that long into its play, with the command the
+  mission scripts use (0x7F4F0DF8). The end cutscene, score screen, next part or mission and save follow as usual. Not
+  proven by it: that the objectives can be met, and whatever the script plays between the last objective and that
+  command. The score screen counts what was really done. In versus it sets the score, or the clock, and the match's own
+  check ends it; a race with neither goes on. The scripted end needs `R2_DETERMINISTIC=1` only to be repeatable.
+- `OFF` in `R2_INPUT` / `R2_INPUT2` is a controller that goes away: the game does not pause or say anything, the craft
+  flies straight on and answers again once the controller is back.
+
+## Game speed
+
+The game runs in real time down to 30 frames a second and slows down below that. A frame's step is FrameSeconds
+(0x80009D00, asked for by 0x7F3A8DA4 in LevelFrame 0x7F200620): `1 / (59.94 - missed)`, `missed` being the retraces a
+second that had no new frame to show, from the time between the last two misses (display object at r13 - 0x7FE8, +0x9C,
+RetraceFrame 0x80009300). It is cut at half the rate, so a step is never over 1/30 s. The step reaches the level's update
+(vtable +0x7C) and the player manager (0x7F4B4B20), whose clock is at +0x4E44.
+
+Measured on the deterministic clock, the same inputs with a slower processor (`R2_DET_STEP=1;<s>:<n>`, frames counted at
+0x7F814EF8). Game time is what the game's clock advanced in one second; distance is the player's (+0x334 of his object).
+
+| | n | frames/s | game time | distance/s |
+|---|---|---|---|---|
+| Flight, Defenders of Ralltiir, 2.75 s | 1 | 59.9 | 1.00 | 129 |
+| | 11 | 39.6 | 1.09 | 140 |
+| | 17 | 21.8 | 0.72 | 93 |
+| | 20 | 17.4 | 0.58 | 75 |
+| On foot, Tatooine Training, 1 s | 1 | 59.9 | 1.00 | 5.7 |
+| | 11 | 46.0 | 0.96 | 5.4 |
+| | 18 | 20.0 | 0.65 | 3.3 |
+| | 24 | 15.0 | 0.47 | 2.3 |
+
+At 40 frames a second the speed is right within about 10% (the step follows an irregular pace with a delay; 1.04 over
+10 s of that flight, at 45). At 20 it is two thirds of the real speed: 20 x 1/30.
+
 ## On the Switch
 
 - Scripted input: `R2_INPUT` (`src/runtime/input.cpp:55`) in `config/settings.cfg` injects presses into

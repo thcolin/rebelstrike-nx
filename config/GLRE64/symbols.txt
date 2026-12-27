@@ -69,3 +69,19 @@
 8000ab4c GpuRingDestroy           # (none): frees +0x34 (0x80004B68) and the object (0x800049B0), clears r13-0x7FE0; from the level's end 0x7F315D54
 # Graphics (the boot crash of v0.3)
 7f3b7324 GfxFifoSetup            # (FIFO size r3): the front end's new GX FIFO; hands the boot FIFO's memory to the VM (0x80007754)
+# The main loop and the levels (found for the end of a mission, the players' ports and the game's speed)
+7f200000 GameMain                 # builds one level object after another (0x7F20044C), at r13-0x7F98: the front end, a hangar or a mission
+7f200620 LevelFrame               # (level r3): one frame. Its time step comes from FrameSeconds (0x7F3A8DA4), 0 while paused (0x7F814ED4 & 3)
+80009d00 FrameSeconds             # -> f1: 1 / (59.94 - retraces missed a second, at most half of them): 1/60 to 1/30 s; two frames shown late in a row count as 30 fps
+80009300 RetraceFrame             # retrace callback: shows the next frame, or counts a missed retrace (display object r13-0x7FE8: +0x9C misses a second)
+7f32275c LevelEnd                 # vtable +0xCC of every mission (level r3, won r4, no further part r5): +0x6F4 0 won / 1 lost, +0x6E0 the next part or -1
+7f20fcdc RequestTransition        # (no fade r3): the main loop leaves the level once the picture is dark
+7f315e14 LevelManagersFrame       # vtable +0xA4 of every mission: the last call of a frame of play (0x7F20088C)
+7f4f278c ScriptRun                # the mission scripts' interpreter
+7f4f0df8 ScriptEndMission         # (command r3): +2 how (0 won, 2 won and no further part, else lost), +3 why; LevelEnd then RequestTransition
+7f3231e0 VersusFrame              # vtable +0x7C of the versus levels
+7f2b1f18 VersusBoardFrame         # (board r3): +0x160 the two scores, +0x170 the target, +0x174 seconds left; ends the match (0x7F2B251C)
+7f4b2594 PlayerOutOfLives         # (player r3): lost, why 255 (254: player 2)
+7f4b4b20 PlayersFrame             # (player manager r3, at r13-30988; step f1): 0x26E8 bytes a player, +0x4DD0 how many
+7f201fc4 PadsFrame                # the four ports, once a frame
+7f202000 PadRecord                # (port r3) -> +0 sticks, +0x10 triggers, +0x18 held, +0x1C pressed, +0x20 a controller is there, +0x21 this read is good
