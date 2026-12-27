@@ -297,7 +297,22 @@ void hle_ViewMapRows(Ctx& c) {
     if (logged++ < 64) logf("wide", "map span tables: %u rows a view (the game's %u x %u)", rows * scale, rows, scale);
 }
 
+// The sky's dither, a 4x4 pattern made for 640x480 that shows as a grid of dots above that. The game leaves it out
+// when the level's strength for it (byte +0x5C of the block at r13 - 0x7B00) is 0. (Red Three 69fc034 found it, and
+// hooks the function that draws it, 0x7F3B5674.)
+static void skyDitherFrame() {
+    constexpr u32 kLevelBlock = 0x800A88A0u - 0x7B00u;
+    if (settings::get().gameDither) return;
+    const u32 at = rd32(kLevelBlock) + 0x5C;
+    if ((!isVm(at) || !vmMapped(at)) && !(at >= 0x80000000u && at < 0x81800000u)) return;
+    if (const u32 strength = rd8(at)) {
+        wr8(at, 0);
+        logf("gfx", "sky dither left out (the level's strength was %u)", strength);
+    }
+}
+
 void hleFrame() {
+    skyDitherFrame();
     unlocksFrame();
     hangarFrame();
     hudEdgesFrame();

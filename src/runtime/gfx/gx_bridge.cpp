@@ -788,6 +788,7 @@ void pictureApply() {
     const float aspect = wide ? 16.f / 9.f : 4.f / 3.f;
     bridgeDrain(RLPM_DRAIN_MENU);
     settings::get().aspect = wide ? settings::Aspect::R16_9 : settings::Aspect::R4_3;
+    settings::get().gameDither = !hd;  // (a pattern for 480 lines)
     VISetFrameBufferScale(settings::resolutionScale(hd ? settings::Resolution::X720 : settings::Resolution::X1));
     AuroraSetDisplayAspect(aspect);
     AuroraSetLetterboxFill(wide);
