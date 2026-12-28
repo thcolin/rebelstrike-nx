@@ -94,6 +94,8 @@ At 40 frames a second the speed is right within about 10% (the step follows an i
   second logs `disc: waiting <n> s: DVD read ...` every second (taken but not finished: stuck in the SD read; not
   taken: the worker is not running); freeze captures list it under the disc commands. perf.cfg `disc_async 0`
   reads on the game thread again.
+- `hidSetNpadJoyAssignmentModeSingleByDefault` outlives the program that calls it: the next ones see a pair of Joy-Cons as two
+  controllers. SDL's driver asks for pairs at each start.
 - An SD card can stall: on 28 December one read of 4 KB took 16 s, and another run spent a minute and a half on reads and writes
   of up to 10 s, `write_ms` and `flush_ms` of the `LOGIO` lines included. The game gives a disc command ten seconds, then shows
   its "turn the console off" screen, so from eight seconds on `discAsyncWatch` holds the game until the bytes come.

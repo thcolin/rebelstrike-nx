@@ -79,7 +79,7 @@ A lone Joy-Con is read as held sideways.
  static bool SWITCH_JoystickInit(void)
  {
      SDL_zeroa(g_connected);
-@@ -124,10 +158,11 @@
+@@ -124,10 +158,14 @@
      // and stick layout, so one Joy-Con works as a standalone controller (single
      // or multiplayer). Dual/Pro/Handheld/GameCube pads are unaffected.
      hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);
@@ -91,11 +91,14 @@ A lone Joy-Con is read as held sideways.
 +                                                HidNpadIdType_No3, HidNpadIdType_No4 };
 +    for (int i = 0; i < NX_SRCS; ++i) {
 +        padInitialize(&g_pads[i], ids[i]);
++        if (ids[i] != HidNpadIdType_Handheld) {
++            hidSetNpadJoyAssignmentModeDual(ids[i]); // a game that splits the pairs leaves them split after it ends
++        }
 +    }
  
      SWITCH_UpdateConnections(false);
      for (int slot = 0; slot < SWITCH_MAX_PLAYERS; ++slot) {
-@@ -183,8 +218,10 @@
+@@ -183,8 +221,10 @@
  
  static SDL_GUID SWITCH_JoystickGetDeviceGUID(int device_index)
  {
@@ -108,7 +111,7 @@ A lone Joy-Con is read as held sideways.
  }
  
  static SDL_JoystickID SWITCH_JoystickGetDeviceInstanceID(int device_index)
-@@ -236,12 +273,8 @@
+@@ -236,12 +276,8 @@
  // SDL's two motor strengths (0-65535) as HD rumble: the low motor at 160 Hz, the high one at 320 Hz (the
  // frequencies libnx's own example and most games use), the same on both sides of the controller. SDL stops a
  // rumble itself when its duration ends by calling this with 0, 0.
@@ -122,7 +125,7 @@ A lone Joy-Con is read as held sideways.
      PadState *pad = &g_pads[slot];
      SWITCH_RumbleSlot *r = &g_rumble[slot];
  
-@@ -251,9 +284,8 @@
+@@ -251,9 +287,8 @@
          return SDL_Unsupported();
      }
      if (style != r->style) {
@@ -133,7 +136,7 @@ A lone Joy-Con is read as held sideways.
          r->style = 0;
          if (R_FAILED(hidInitializeVibrationDevices(r->handles, count, id, (HidNpadStyleTag)style))) {
              return SDL_SetError("hidInitializeVibrationDevices failed");
-@@ -280,6 +312,20 @@
+@@ -280,6 +315,20 @@
      return true;
  }
  
@@ -154,7 +157,7 @@ A lone Joy-Con is read as held sideways.
  static bool SWITCH_JoystickRumbleTriggers(SDL_Joystick *joystick, Uint16 left_rumble, Uint16 right_rumble)
  {
      return SDL_Unsupported();
-@@ -310,34 +356,80 @@
+@@ -310,34 +359,80 @@
      return (Sint16)v;
  }
  
@@ -253,7 +256,7 @@ A lone Joy-Con is read as held sideways.
      u64 changed = held ^ joystick->hwdata->previous_buttons;
      if (changed) {
          for (int i = 0; i < NB_BUTTONS; i++) {
-@@ -349,18 +441,13 @@
+@@ -349,18 +444,13 @@
      }
      joystick->hwdata->previous_buttons = held;
  
