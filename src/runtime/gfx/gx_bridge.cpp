@@ -90,6 +90,7 @@ extern "C" void rlWindowEnsure(void);
 #endif
 
 #ifdef __SWITCH__
+extern "C" void rlnx_sqlite_started(void);  // switch/src/sqlite_vfs.cpp
 // RL-NX: frame phase marks for the sampling profiler (switch/src/prof_switch.cpp, boot.cfg R2_PROFILE):
 // 0 frame opened, 1 game done (aurora_end_frame starts), 2 aurora_end_frame done, 3 wait done. The game
 // does its own waiting inside the guest (VIWaitForRetrace idles in events.cpp), so 3 follows 2 directly
@@ -5244,6 +5245,7 @@ bool switchInit() {
     const AuroraInfo info = aurora_initialize(0, nullptr, &cfg);
     logf("gfx", "Aurora up: backend %d, window %ux%u", int(info.backend), info.windowSize.width, info.windowSize.height);
 #if defined(__SWITCH__)
+    rlnx_sqlite_started();  // (switch/src/sqlite_vfs.cpp: the pipeline cache is loaded)
     hdStart();  // RL-NX (Stage 12): HD TEXTURES
 #endif
     s_xfb = true;

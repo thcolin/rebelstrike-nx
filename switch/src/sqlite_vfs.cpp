@@ -61,11 +61,20 @@ struct SharedFile {
     // time, which is one SD round trip per page. Any overlapping write drops it.
     Block blocks[BlockCount];
     u64 tick;
+    char* whole; // the start-up copy, `wholeSize` bytes long; null once written over or after the start
+    u64 wholeSize;
+    bool wholeTried;
     std::chrono::steady_clock::time_point statStart;
     u64 reads, blockHits, fsReads, fsBytes, fsNs;
 };
 std::mutex handleMutex;
 SharedFile* handles = nullptr;
+// Rebel Strike: until the renderer is up (rlnx_sqlite_started) a database is read whole at its first read and served from
+// that copy. Aurora loads its pipeline cache in the order the pipelines were first drawn, which is not their order in the
+// file: the start read 25 MB of it 32 KB at a time from all over, 8 ms each, and took 9 to 17 seconds more, longer after
+// each new mission.
+constexpr s64 WholeLimit = 64 * 1024 * 1024;
+bool starting = true;
 SharedFile* findHandle(FsFileSystem* fs, const char* path) {
     for (auto* shared = handles; shared; shared = shared->next)
         if (shared->fs == fs && strcasecmp(shared->path, path) == 0)
@@ -101,8 +110,13 @@ int unlock(sqlite3_file* base, int level) {
     f->lock = level;
     return SQLITE_OK;
 }
-// Drops every cached block that overlaps [offset, offset + amount).
+void dropWhole(SharedFile* shared) {
+    std::free(shared->whole);
+    shared->whole = nullptr;
+}
+// Drops every cached block that overlaps [offset, offset + amount), and the start-up copy.
 void invalidateBlocks(SharedFile* shared, u64 offset, u64 amount) {
+    dropWhole(shared);
     for (auto& block : shared->blocks)
         if (block.length && offset < block.base + BlockSize && block.base < offset + amount)
             block.length = 0;
@@ -128,6 +142,7 @@ int close(sqlite3_file* base) {
         *entry = shared->next;
         for (auto& block : shared->blocks)
             std::free(block.data);
+        dropWhole(shared);
         delete shared;
     }
     f->shared = nullptr;
@@ -207,6 +222,28 @@ Block* loadBlock(SharedFile* shared, u64 base) {
     victim->used = ++shared->tick;
     return victim;
 }
+// Reads the whole file for the start. On any failure there is no copy and the blocks serve as ever.
+void loadWhole(SharedFile* shared) {
+    shared->wholeTried = true;
+    if (shared->size <= static_cast<s64>(BlockSize) * BlockCount || shared->size > WholeLimit)
+        return;
+    const u64 size = static_cast<u64>(shared->size);
+    char* data = static_cast<char*>(std::aligned_alloc(0x1000, (size + 0xFFF) & ~u64(0xFFF)));
+    if (!data)
+        return;
+    constexpr u64 Chunk = 4 * 1024 * 1024;
+    for (u64 at = 0; at < size;) {
+        const u64 length = size - at < Chunk ? size - at : Chunk;
+        u64 count = 0;
+        if (R_FAILED(readRaw(shared, at, data + at, length, count)) || count != length) {
+            std::free(data);
+            return;
+        }
+        at += length;
+    }
+    shared->whole = data;
+    shared->wholeSize = size;
+}
 // Logs a SQLVFS line (reads, cache hits, native reads, KiB and time spent) at most every 2 s per file.
 void reportStats(SharedFile* shared, std::chrono::steady_clock::time_point now) {
     if (shared->reads) {
@@ -241,6 +278,13 @@ int read(sqlite3_file* base, void* buffer, int amount, sqlite3_int64 offset) {
         available < static_cast<u64>(amount) ? available : static_cast<u64>(amount);
     u64 count = 0;
     Result rc = 0;
+    if (starting && !shared->wholeTried)
+        loadWhole(shared);
+    if (shared->whole && static_cast<u64>(offset) + requested <= shared->wholeSize) {
+        std::memcpy(buffer, shared->whole + offset, requested);
+        ++shared->blockHits;
+        count = requested;
+    }
     while (count < requested) {
         const u64 position = static_cast<u64>(offset) + count;
         const u64 blockBase = position / BlockSize * BlockSize;
@@ -561,6 +605,14 @@ sqlite3_vfs vfs = {
     access,      fullPath,        nullptr,         nullptr, nullptr, nullptr, randomness, sleep,
     currentTime, lastError,       currentTime64,   nullptr, nullptr, nullptr};
 } // namespace
+
+// The renderer is up and has read its caches: the start-up copies are given back.
+extern "C" void rlnx_sqlite_started(void) {
+    std::lock_guard guard(handleMutex);
+    starting = false;
+    for (auto* shared = handles; shared; shared = shared->next)
+        dropWhole(shared);
+}
 
 // Fast exit skips SQLite shutdown. Flush writable handles before process exit.
 // Use bounded lock attempts because an abort may originate inside SQLite.
