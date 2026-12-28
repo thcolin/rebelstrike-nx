@@ -194,6 +194,14 @@ void workerMain(void*) {
             }
         }
         if (seq) {
+            // R2_DISC_STALL=<seconds>:<n>: the first DVD read after so many seconds takes n more, as when the SD card stalls
+            static const char* stall = getenv("R2_DISC_STALL");
+            static const u64 up = svcGetSystemTick();
+            if (double at = 0, n = 0; stall && std::sscanf(stall, "%lf:%lf", &at, &n) == 2 && double(svcGetSystemTick() - up) > at * 19.2e6) {
+                stall = nullptr;
+                logf("disc", "R2_DISC_STALL: %.0f s", n);
+                svcSleepThread(s64(n * 1e9));
+            }
             const bool ok = readAny(off, s_di.bufferFor(len), len);  // (the buffer is this thread's until finish)
             // Under s_cacheMx: a newer read's post comes before its own EV_DI, so this never moves that one earlier.
             std::lock_guard<std::mutex> lk(s_cacheMx);
@@ -376,6 +384,15 @@ void discAsyncWatch() {
         line = asyncLine();
     }
     logf("disc", "waiting %llu s: %s", (unsigned long long)sec, line.c_str());
+    if (sec < 8) return;
+    // The game takes a drive that has not answered after ten seconds for a broken one, and asks for the console to be
+    // turned off. An SD card can stall for longer (16 s, 28 December): the game stands still here until the bytes come. The
+    // drive's interrupt then goes first, and its handler cancels the timeout.
+    std::unique_lock<std::mutex> lk(s_cacheMx);
+    while (s_di.outstanding() && !s_workerStop) s_cacheCv.wait_for(lk, std::chrono::milliseconds(20));
+    const double waited = double(svcGetSystemTick() - s_diPostTick) / 19.2e6;
+    lk.unlock();
+    logf("disc", "the read came after %.1f s, the game goes on", waited);
 }
 
 // RL-NX: the relaunch teardown (relaunch_switch.cpp) ends the read-ahead worker.
