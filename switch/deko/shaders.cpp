@@ -16,9 +16,11 @@
 //   - the load budget: the render worker copies at most COS_DK_SHADER_BUDGET compiled shaders a frame
 //     into code memory (default 64; 0 = no limit); a draw whose shader is not loaded yet is skipped
 //     (a brief pop-in) and counted per entry.
-// In SFA-NX the default budget is 0 (no limit, COS_DK_SHADER_BUDGET unset). Each session also writes a
-// journal under cache/deko/sessions/ (the stages it used and how often), for offline analysis; the shader
-// pack is built from Aurora's pipeline rows and dksh_local.bin by switch/builder/make-shaderpack.py.
+// In SFA-NX the default budget is 0 (no limit, COS_DK_SHADER_BUDGET unset). COS_DK_SHADER_JOURNAL=1 also writes,
+// for offline analysis, a journal per session under cache/deko/sessions/ (the stages it used and how often) and each
+// new stage's WGSL under cache/deko/sources/. Off by default: on a slow SD card these writes hold up the disc reads
+// (2026-12-27: 283 new shaders, reads of 20 bytes waiting 1 to 3 s, a mission's load 28 s). The shader pack does not
+// need them: it is built from Aurora's pipeline rows and dksh_local.bin by switch/builder/make-shaderpack.py.
 #include "dk.h"
 
 #include <pthread.h>
@@ -83,7 +85,8 @@ std::atomic<Handle> g_workerHandle{INVALID_HANDLE};
 uint64_t g_compilerId = 0;
 std::mutex g_cacheMutex;
 std::atomic<bool> g_cacheWritable{true};
-std::string g_sessionPath;
+bool g_journal = false;  // COS_DK_SHADER_JOURNAL (shaders_init)
+std::string g_sessionPath;  // empty: no session journal
 // The journals' SD-card writes. Callers only queue them (g_cacheMutex); the uam worker writes them
 // with no lock held, while no draw waits for a compile (flush_writes). A card write can stall for
 // hundreds of ms, and every pipeline build takes g_cacheMutex for a cache hit (shader_note_stage).
@@ -427,14 +430,15 @@ void shader_note_stage(const std::string& key, ShaderStage stage, uint64_t hash,
     if (!g_sessionPath.empty()) append_stage_record(&g_sessionStages,record);
 }
 
-// A new stage: its record goes to both cache files, and its WGSL source to cache/deko/sources/ (kept for
-// offline tests of the translator).
+// A new stage: its record goes to dksh_local.bin, and with the journal on to the session's file, its WGSL source to
+// cache/deko/sources/ (kept for offline tests of the translator).
 void shader_record_stage(const std::string& key, ShaderStage stage, uint64_t hash,
                          const std::vector<SlotBinding>& slots, const std::string& source) {
     std::vector<uint8_t> bytes;
     DkshNamedRecord record{stage,key,hash,slots};
     append_stage_record(&bytes,record);
     append_cache(bytes);
+    if (!g_journal) return;
     char path[256];
     std::snprintf(path,sizeof path,"%s/sources/%016llx.wgsl",kFailDir,(unsigned long long)glsl_hash(source));
     std::lock_guard lock(g_cacheMutex);
@@ -547,8 +551,29 @@ void shaders_shutdown() {
     g_workerUp = false;
 }
 
+// This session's journal under cache/deko/sessions/ (COS_DK_SHADER_JOURNAL=1).
+void open_session() {
+    mkdir(COS_SWITCH_DATA_DIR "/cache/deko/sessions",0777);
+    mkdir(COS_SWITCH_DATA_DIR "/cache/deko/sources",0777);
+    g_sessionPath=std::string(kFailDir)+"/sessions/"+std::to_string(std::time(nullptr))+"-"+std::to_string(now_ns());
+    if (mkdir(g_sessionPath.c_str(),0777)!=0 ||
+        !journal::write(g_sessionPath+"/stages.bin",dksh_file_header(g_compilerId),"wb")) {
+        dklog("shaders: cannot create session journal");g_sessionPath.clear();
+    } else {
+        const std::string csv="time_ns,stage,glsl_hash,draws_total\n";
+        journal::write(g_sessionPath+"/usage.csv",{csv.begin(),csv.end()},"wb");
+        char info[384];
+        std::snprintf(info,sizeof info,"{\"build_stamp\":\"%s\",\"compiler_id\":\"%016llx\",\"loaded_stages\":%llu,\"usage_interval_seconds\":5}\n",
+            kartpad_build_stamp?kartpad_build_stamp:"unknown",(unsigned long long)g_compilerId,(unsigned long long)g_loaded.load());
+        const std::string metadata=info;
+        if (!journal::write(g_sessionPath+"/session.json",{metadata.begin(),metadata.end()},"wb"))
+            dklog("shaders: session identity write failed");
+        dklog("shader training: session=%s; new stage records saved immediately, cached ones and use counts every 5s",g_sessionPath.c_str());
+    }
+}
+
 // Startup: count the shaders the seed loaded, handle a pending "Clear shader cache", load dksh_local.bin,
-// open this session's journal, and start the uam worker.
+// open this session's journal if asked for, and start the uam worker.
 void shaders_init(uint32_t gxConfigVersion) {
     g_compilerId = dksh_compiler_id(gxConfigVersion);
     mkdir(COS_SWITCH_DATA_DIR "/cache", 0777);
@@ -569,23 +594,8 @@ void shaders_init(uint32_t gxConfigVersion) {
               aside.c_str());
     }
     read_local(gxConfigVersion);
-    mkdir(COS_SWITCH_DATA_DIR "/cache/deko/sessions",0777);
-    mkdir(COS_SWITCH_DATA_DIR "/cache/deko/sources",0777);
-    g_sessionPath=std::string(kFailDir)+"/sessions/"+std::to_string(std::time(nullptr))+"-"+std::to_string(now_ns());
-    if (mkdir(g_sessionPath.c_str(),0777)!=0 ||
-        !journal::write(g_sessionPath+"/stages.bin",dksh_file_header(g_compilerId),"wb")) {
-        dklog("shaders: cannot create session journal");g_sessionPath.clear();
-    } else {
-        const std::string csv="time_ns,stage,glsl_hash,draws_total\n";
-        journal::write(g_sessionPath+"/usage.csv",{csv.begin(),csv.end()},"wb");
-        char info[384];
-        std::snprintf(info,sizeof info,"{\"build_stamp\":\"%s\",\"compiler_id\":\"%016llx\",\"loaded_stages\":%llu,\"usage_interval_seconds\":5}\n",
-            kartpad_build_stamp?kartpad_build_stamp:"unknown",(unsigned long long)g_compilerId,(unsigned long long)g_loaded.load());
-        const std::string metadata=info;
-        if (!journal::write(g_sessionPath+"/session.json",{metadata.begin(),metadata.end()},"wb"))
-            dklog("shaders: session identity write failed");
-        dklog("shader training: session=%s; new stage records saved immediately, cached ones and use counts every 5s",g_sessionPath.c_str());
-    }
+    g_journal = env_long("COS_DK_SHADER_JOURNAL", 0) != 0;
+    if (g_journal) open_session();
     translate_init();
     start_worker();
     dklog("shaders: %llu loaded; misses compiled by the uam worker and appended to %s; load budget %u per frame "
