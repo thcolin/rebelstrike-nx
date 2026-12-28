@@ -84,8 +84,8 @@ certainly slower.
 
 The lowest second of each, co-op and versus are in [docs/CONSOLE_RUNS.md](docs/CONSOLE_RUNS.md).
 
-Defenders of Ralltiir again, with an earlier script that flies elsewhere in the battle and is measured from its first second, over 68
-seconds. The four lines are the same flight, once each:
+Defenders of Ralltiir again, with an earlier script: its flight and its 68 seconds are not those of the table above, so the averages
+differ. The four lines are one and the same flight, once each:
 
 | Version, picture | Average fps | Lowest second | Graphics thread, ms a frame |
 |---|---|---|---|
