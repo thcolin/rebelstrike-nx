@@ -1,0 +1,35 @@
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -169,6 +169,22 @@
+ struct PassSnapshotPool {
+   std::vector<PassSnapshotEntry> entries;
+   size_t used = 0;
++  size_t peak = 0; // the most a frame used since the last trim
++  uint32_t frames = 0;
++
++  // Red Three: the slot starts a new frame. What none of its last 32 frames needed is given back: one frame of Rebel
++  // Strike's menus asks for dozens of copies of the picture, 240 MiB at 1280x720, which the pool kept from then on.
++  void begin_frame() {
++    peak = std::max(peak, used);
++    used = 0;
++    if (++frames >= 32) {
++      if (entries.size() > peak) {
++        entries.resize(peak);
++      }
++      peak = 0;
++      frames = 0;
++    }
++  }
+ };
+ std::array<PassSnapshotPool, FrameSlotCount> g_passSnapshotPools;
+ 
+@@ -691,7 +707,7 @@
+   }
+   g_recorder.packet = &packet;
+   g_recorder.frameSlot = frameSlot;
+-  g_passSnapshotPools[frameSlot].used = 0;
++  g_passSnapshotPools[frameSlot].begin_frame();
+   g_presentPools[frameSlot].used = 0;
+   g_recorder.drawCallCount = 0;
+   g_recorder.mergedDrawCallCount = 0;

@@ -214,7 +214,7 @@ index aa1fe50..f5fb8a3 100644
      sceneColor.clearValue = clearColorValue;
    }
 +  const bool colorClearDraw = clearColor && !fullColorClear;
-   newPass.commands.reserve(2048);
+   newPass.commands.reserve(PassCommandsReserved);
    current_render_passes().emplace_back(std::move(newPass));
    ++g_recorder.currentRenderPass;
  

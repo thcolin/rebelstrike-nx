@@ -1,0 +1,33 @@
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -151,6 +151,11 @@
+   }
+ };
+ LruCache<OffscreenCacheKey, OffscreenCacheEntry> g_offscreenCache{RenderTextureCacheLimits};
++
++// Red Three: commands a pass has room for before its list grows. 2048 (320 KiB) for every pass: a frame that Rebel Strike
++// spends loading a mission has 1,220 passes, one for each texture it renders and copies, so 390 MiB for 1.6 MiB of
++// commands, and the Switch ran out of memory there. A picture's own passes hold some hundreds of commands.
++constexpr size_t PassCommandsReserved = 64;
+ 
+ // Pooled destinations for the public resolve_pass API. Entries are recycled
+ // per frame slot: a slot is only re-acquired after the render worker has
+@@ -465,7 +470,7 @@
+     newPass.colorAttachments[i].loadOp = wgpu::LoadOp::Undefined;
+     newPass.colorAttachments[i].clear = false;
+   }
+-  newPass.commands.reserve(2048);
++  newPass.commands.reserve(PassCommandsReserved);
+   current_render_passes().emplace_back(std::move(newPass));
+   ++g_recorder.currentRenderPass;
+   push_command(CommandType::SetViewport, Command::Data{.setViewport = g_recorder.cachedViewport});
+@@ -1078,7 +1083,7 @@
+     sceneColor.clear = true;
+     sceneColor.clearValue = clearColorValue;
+   }
+-  newPass.commands.reserve(2048);
++  newPass.commands.reserve(PassCommandsReserved);
+   current_render_passes().emplace_back(std::move(newPass));
+   ++g_recorder.currentRenderPass;
+ 
