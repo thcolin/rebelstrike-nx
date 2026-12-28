@@ -141,18 +141,19 @@ compiler is killed for lack of memory, run it with 4: `run env RL_NX_DEKO=1 bash
 ### 4. Optional: the shader pack
 
 The Switch compiles a shader, a small program for its GPU, the first time a scene needs it. That slows the first visit
-to each mission. The pack holds shaders compiled ahead, on your computer. It needs the list of shaders that comes with
-Red Three: take `RedThree-windows-x64.zip` from
-[its release 0.3.2](https://github.com/TypingTurtle/red_three/releases/tag/v0.3.2), and extract
-`initial_pipeline_cache.db` from it into the repository's folder. Then, after step 3:
+to each mission. The pack holds shaders compiled ahead, on your computer, from the list this repository carries. After
+step 3:
 
 ```sh
-run python3 switch/builder/make-shaderpack.py pack initial_pipeline_cache.db
+run python3 switch/builder/make-shaderpack.py pack
 ```
 
 This writes `pack/initial_dksh_cache.bin`, to copy to `sdmc:/switch/RebelStrike-NX/cache/deko/` on the SD card; create
-that folder if the game has not been started yet. The pack holds about 3,200 shaders, not every one of every mission: the
-Switch compiles the others when it meets them.
+that folder if the game has not been started yet. The pack holds 6,531 shaders: those met in every mission, co-op mission
+and versus arena flown for a minute or so, not every one they can need. The Switch compiles the others when it meets them.
+
+The list, `config/GLRE64/pipelines.db.xz`, holds render settings only, nothing from the disc. 3,739 of its 8,470 rows come
+from Red Three 0.3.2, the rest from flights of this port.
 
 ## Install on the Switch
 
