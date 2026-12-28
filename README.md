@@ -39,8 +39,8 @@ Looking for the game before this one, Rogue Leader? digdat0's
 | Revenge of the Empire, the first mission | ✅ played to its end on the console |
 | Six more missions: training on Tatooine, the Death Star rescue, Relics of Geonosis, Defenders of Ralltiir, Extraction from Ralltiir, Hoth | ✅ each run on the console for a minute or more by a script |
 | The other thirteen missions | 🟡 seen on Linux, not on the console yet |
-| Co-op (13 missions) and versus (23 arenas), split screen | 🟡 seen on Linux, not on the console yet |
-| True 16:9 at 720 lines, or 4:3 with bars | 🟡 seen on Linux, not on the console yet |
+| Co-op (13 missions) and versus (23 arenas), split screen | 🟡 one co-op mission, Hoth, run on the console by a script, both players flying; the others seen on Linux. Real controllers not tried |
+| True 16:9 at 720 lines, or 4:3 with bars | ✅ both on the console; switching between them during the game not tried there |
 | Saves: create, load after a restart | ✅ |
 | Text and voices in French | ✅ |
 | Text in German, Spanish or Italian | 🟡 seen on Linux, not on the console yet. Of the 948 texts read, out of 1,037, none is missing; in Spanish the disc itself left two in English |
@@ -54,9 +54,10 @@ Known problems:
 
 - **Below 30 fps the game slows down** instead of skipping: at 20 fps it runs at about two thirds of its speed. Above 30
   fps it keeps its real speed.
-- Defenders of Ralltiir dropped to about 20 fps for some fifteen seconds at the height of the battle, before the changes of
-  27 December. They should help; nobody has measured them on the console.
-- 16:9 shows more of the world, so it costs more: 14 % more draws a frame over Ralltiir. Two players cost more still, up to
+- Defenders of Ralltiir drops to about 20 fps for some ten seconds at the height of the battle in 16:9 at 720 lines. In 4:3
+  at 480 lines its lowest second is 24.
+- Co-op on Hoth runs at 18 to 45 fps, mostly 20 to 30, so in slow motion for a good part of it.
+- 16:9 shows more of the world, so it costs more: 14 % more draws a frame over Ralltiir on Linux. Two players cost more still, up to
   13,800 draws a frame against 10,200 in the heaviest solo flight measured. The menu can go back to 4:3 and to 480 lines.
 - The first visit to a mission can run at 10 to 25 fps while the Switch compiles its shaders. They are kept on the SD
   card, so the next visits are not affected. A [shader pack](#4-optional-the-shader-pack) makes part of them ahead.
@@ -82,6 +83,15 @@ itself asks for GPU 460 MHz. The game was then drawn in 4:3 at 480 lines, and wi
 | Revenge of the Empire, the rest | 44 to 57 |
 | Defenders of Ralltiir | 40, with the drop described above |
 | Hoth, on foot | 40, never under 30 |
+
+The same scripted flight of Defenders of Ralltiir, once each, over 68 seconds. The last three on 28 December:
+
+| Version, picture | Average fps | Lowest second | Graphics thread, ms a frame |
+|---|---|---|---|
+| 26 December, 4:3 at 480 lines | 40.5 | 19 | 18.4 |
+| Now, 4:3 at 480 lines | 45.0 | 24 | 14.6 |
+| Now, 16:9 at 720 lines (the default) | 37.8 | 19 | 19.1 |
+| Now, 16:9 at 720 lines, `R2_FIFO_FAST=0` | 32.4 | 15 | 25.0 |
 
 One thread sets the pace: the one that turns the GameCube's graphics commands into the Switch's.
 

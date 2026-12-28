@@ -57,8 +57,11 @@ estimated for the heavy flight above.
 - Revenge of the Empire: 10 pictures of 20 identical. The other 10 differ by a few pixels to two thousand, and so do the same
   10 between two runs of the old paths.
 
-16 % of the 21.9 ms above is 3.5 ms, the sum of the low ends of the table. That is the estimate to keep: Yavin's heavy flight
-from 42 to 49 fps at most, where the game thread, at 83 %, becomes the next limit.
+16 % of the 21.9 ms above is 3.5 ms, the sum of the low ends of the table.
+
+Measured on the console on 28 December, Defenders of Ralltiir in 16:9 at 720 lines, 68 s of the same scripted flight, one run
+each: the FIFO thread takes 19.1 ms a frame instead of 25.0 with `R2_FIFO_FAST=0`, and the flight runs at 37.8 fps instead of
+32.4. Yavin has not been measured again.
 
 What does not help the limit of this port:
 

@@ -126,6 +126,11 @@ At 40 frames a second the speed is right within about 10% (the step follows an i
   64 (pipelines). They are in `patches/aurora/0200` to `0205`; `switch/tools/fifo_fast_test.sh` compares each with the path it
   replaces. To see on the console what they give: the same mission with `R2_FIFO_FAST=0` and without, then `fifo=` of
   `[pm-thr]`.
+- Memory: a heap that runs out stops the program in `operator new` (`brk`, `switch/src/malloc_switch_new.cpp`), often far
+  from what filled it. `heap never used` and `image heap` of the `[dk] frames` line tell how close it is: 504 MiB and 220 MiB
+  in co-op on Hoth. Loading a mission is the peak.
+- `COS_DK_SHADER_JOURNAL=1` writes the shaders a session used under `cache/deko/sessions/` and `sources/`, for offline analysis.
+  It is off because those writes held up the disc reads on a slow SD card.
 - The first start after a large copy to the SD card reads it ten times slower (15 s more before the first frame), which
   also shifts a scripted input. Throw that run away.
 
