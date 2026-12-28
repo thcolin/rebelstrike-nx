@@ -1,0 +1,183 @@
+Subject: [PATCH] a pass that computes on texels is drawn at its logical size
+
+Rebel Strike computes Dantooine's water with 1,024 such passes as the mission loads. At 720 lines their neighbours fell on
+the edge between two texels, and the Switch's GPU and a desktop one did not read the same.
+
+---
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+index 6ab16e6..008b7ed 100644
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -136,6 +136,7 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+       g_gxState.scratchDrawn[slot] = false;
+       g_gxState.scratchWide[slot] = false;
+       g_gxState.scratchWideDrawn[slot] = 0.f;
++      g_gxState.scratchTexels[slot] = false;
+       if (g_gxState.scratchCurrent == static_cast<s32>(slot)) {
+         g_gxState.scratchCurrent = -1; // (the slot's old area is gone)
+       }
+@@ -152,6 +153,8 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+       break;
+     }
+   }
++  // a texel pass (gx.cpp) was drawn at its logical size
++  const bool texels = scratchSlot >= 0 && g_gxState.scratchTexels[static_cast<size_t>(scratchSlot)];
+   const float wide = scratchSlot >= 0 ? g_gxState.scratchWideDrawn[static_cast<size_t>(scratchSlot)] : 0.f;
+   if (scratchSlot >= 0 && fromCopy) {
+     // an effect pass: its next passes are drawn wider if this one was drawn from the wide picture
+@@ -168,7 +171,7 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+     }
+   }
+   const auto rect = wide > 1.f ? map_wide_copy_rect(g_gxState.texCopySrc, wide)
+-                               : map_logical_scissor(g_gxState.texCopySrc, uniform ? 1 : 0);
++                               : map_logical_scissor(g_gxState.texCopySrc, texels ? 2 : uniform ? 1 : 0);
+   u32 firstRow = 0;
+   auto* outer = enclosing_copy(dest, g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight, g_gxState.texCopyFmt,
+                                firstRow);
+@@ -203,7 +206,7 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+     }
+   }
+   auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight, uniform);
+-  if (const u32 n = g_gxState.texCopyNative) {
++  if (const u32 n = texels ? 1 : g_gxState.texCopyNative) {
+     // never larger than the render resolution's copy (a small window: the same picture)
+     dstWidth = std::min(dstWidth, g_gxState.texCopyDstWidth * n);
+     dstHeight = std::min(dstHeight, g_gxState.texCopyDstHeight * n);
+@@ -284,6 +287,10 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+   const auto clearDepth = clear && g_gxState.depthUpdate;
+   gfx::resolve_pass_into(copy.handle, rect, clearColor, clearAlpha, clearDepth, g_gxState.clearColor,
+                          clear_depth_value(), texCopyFmt, g_gxState.pixelFmt);
++  if (texels && clear) { // the next pass is judged anew (begin_scratch_pass)
++    g_gxState.scratchTexels[static_cast<size_t>(scratchSlot)] = false;
++    set_logical_viewport(g_gxState.logicalViewport); // (the game need not set it again)
++  }
+ }
+ 
+ void copy_disp(GXBool clear) noexcept {
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index f5fbd3d..5d27d60 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1600,6 +1600,9 @@ static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
+   const auto fmt = static_cast<GXVtxFmt>(cmd & CP_VAT_MASK);
+   const auto prim = static_cast<GXPrimitive>(cmd & CP_OPCODE_MASK);
+   if (g_gxState.scratchCurrent >= 0) {
++    if (!g_gxState.scratchDrawn[static_cast<size_t>(g_gxState.scratchCurrent)]) {
++      begin_scratch_pass();
++    }
+     // drawn at a scratch area's one scale: its next copy reads at that scale (uniform_copy_rect)
+     g_gxState.scratchDrawn[static_cast<size_t>(g_gxState.scratchCurrent)] = true;
+     // ...or that much wider (wide effect maps, gx.cpp): its copies read it so
+diff --git a/lib/gx/gx.cpp b/lib/gx/gx.cpp
+index 2e9536f..79df39f 100644
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -544,6 +544,56 @@ const std::array<Mat3x4<float>, MaxTexMtx>& draw_tex_mtxs(const ShaderInfo& info
+   return out;
+ }
+ 
++// Rebel Strike: texel passes. Dantooine's water is a picture the game computes once, as the mission loads: 1,024 steps of
++// waves in a 256x256 scratch area, each reading the copy of the last one at a texel's own place and at its four
++// neighbours', a 1/256 offset away and point sampled. At 720 lines the area was drawn 1.5 times larger, so the
++// neighbours fell on the edge between two texels: which one is read was up to the GPU, and on the Switch the waves
++// died out and left a dotted sea. A pass that reads a copy of its own size at several places without filtering works on
++// texels, not on a picture: it is drawn and copied at its logical size. The first one already: what a wrong step leaves
++// between the texels stays in the waves.
++static bool is_texel_pass() noexcept {
++  const auto& vp = g_gxState.logicalViewport;
++  std::array<u8, MaxTextures> coords{}; // the texture coordinates each texture is read at
++  for (u32 i = 0; i < g_gxState.numTevStages && i < MaxTevStages; ++i) {
++    const auto& st = g_gxState.tevStages[i];
++    if (st.texCoordId == GX_TEXCOORD_NULL || st.texMapId == GX_TEXMAP_NULL) {
++      continue;
++    }
++    coords[static_cast<u32>(st.texMapId) & 7] |= static_cast<u8>(1u << (static_cast<u32>(st.texCoordId) & 7));
++  }
++  for (u32 map = 0; map < MaxTextures; ++map) {
++    const auto& tex = g_gxState.loadedTextures[map];
++    if (std::popcount(coords[map]) < 2 || tex.mag_filter() != GX_NEAR || tex.min_filter() != GX_NEAR) {
++      continue;
++    }
++    const auto it = g_gxState.copyTextures.find(tex.data);
++    if (it != g_gxState.copyTextures.end() && std::abs(vp.width - static_cast<float>(it->second.width)) <= 2.f &&
++        std::abs(vp.height - static_cast<float>(it->second.height)) <= 2.f) {
++      return true;
++    }
++  }
++  return false;
++}
++
++void begin_scratch_pass() noexcept {
++  const auto slot = static_cast<size_t>(g_gxState.scratchCurrent);
++  if (g_gxState.scratchTexels[slot] || !uniform_rtt_viewport(g_gxState.logicalViewport) || !is_texel_pass()) {
++    return;
++  }
++  g_gxState.scratchTexels[slot] = true;
++  set_logical_viewport(g_gxState.logicalViewport);
++  static bool logged = false;
++  if (!std::exchange(logged, true)) {
++    const auto& r = g_gxState.scratchRects[slot];
++    Log.info("texel pass {}x{} at ({}, {}): drawn at its logical size", r.width, r.height, r.x, r.y);
++  }
++}
++
++static float area_scale(const gfx::ClipRect* r, float scaleX, float scaleY) noexcept {
++  const bool texels = g_gxState.scratchTexels[static_cast<size_t>(r - g_gxState.scratchRects.data())];
++  return texels ? 1.f : std::min(scaleX, scaleY);
++}
++
+ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept {
+   if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE) {
+     return logicalViewport;
+@@ -559,7 +609,7 @@ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcep
+   const float originX = scaleX, originY = scaleY;
+   float left = logicalViewport.left * originX, top = logicalViewport.top * originY;
+   if (const auto* r = rtt_rect(logicalViewport)) {
+-    scaleX = scaleY = std::min(scaleX, scaleY);
++    scaleX = scaleY = area_scale(r, scaleX, scaleY);
+     // an effect area drawn from the wide picture: f times wider (wide effect maps, above)
+     scaleX *= scratch_wide_factor(static_cast<size_t>(r - g_gxState.scratchRects.data()));
+     // It is the area's corner that keeps its place. The viewport's offset from that corner is
+@@ -602,7 +652,7 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor, int unifo
+   float top = static_cast<float>(logicalScissor.y) * originY;
+   if (uniform < 0) {
+     if (const auto* r = rtt_rect(g_gxState.logicalViewport)) {
+-      scaleX = scaleY = std::min(scaleX, scaleY);
++      scaleX = scaleY = area_scale(r, scaleX, scaleY);
+       // (as the viewport was mapped: set_logical_viewport)
+       const auto slot = static_cast<s32>(r - g_gxState.scratchRects.data());
+       if (slot == g_gxState.scratchCurrent) {
+@@ -616,7 +666,7 @@ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor, int unifo
+       top = ry * originY + (static_cast<float>(logicalScissor.y) - ry) * scaleY;
+     }
+   } else if (uniform > 0) {
+-    scaleX = scaleY = std::min(scaleX, scaleY);
++    scaleX = scaleY = uniform == 2 ? 1.f : std::min(scaleX, scaleY);
+   }
+ 
+   const float right = left + static_cast<float>(logicalScissor.width) * scaleX;
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+index 85ba79b..3f4a37e 100644
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -484,6 +484,8 @@ struct GXState {
+   std::array<bool, 32> scratchWide{};
+   std::array<float, 32> scratchWideDrawn{};
+   float scratchCurrentWide = 0.f;
++  // Rebel Strike (texel passes, gx.cpp): per scratch area, whether the pass being drawn is one, at the area's logical size
++  std::array<bool, 32> scratchTexels{};
+   // The copies that ever were such a map (CopyTextureRef::tapScale < 1): the only ones draw_tex_mtxs
+   // has to look up, for every draw's uniforms. More than fit: it looks all of them up.
+   std::array<const void*, 8> tapMaps{};
+@@ -617,8 +619,10 @@ void evict_texture_object(u32 texObjId) noexcept;
+ void evict_tlut_object(u32 tlutObjId) noexcept;
+ Vec2<uint32_t> logical_fb_size() noexcept;
+ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept;
++// before the first draw of a scratch area's pass: takes the area to its logical size if it is a texel pass (gx.cpp)
++void begin_scratch_pass() noexcept;
+ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor) noexcept;
+-// uniform: -1 follows the current viewport, 0 the target's own scales, 1 one scale on both axes
++// uniform: -1 follows the current viewport, 0 the target's own scales, 1 one scale on both axes, 2 the logical size (texel passes)
+ gfx::ClipRect map_logical_scissor(const gfx::ClipRect& logicalScissor, int uniform) noexcept;
+ bool uniform_rtt_viewport(const gfx::Viewport& logicalViewport) noexcept;
+ // a row or column strip of a render-to-texture area, not the area itself (gx.cpp)
