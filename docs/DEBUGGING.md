@@ -68,10 +68,20 @@ At 40 frames a second the speed is right within about 10% (the step follows an i
 
 ## On the Switch
 
-- Scripted input: `R2_INPUT` (`src/runtime/input.cpp:55`) in `config/settings.cfg` injects presses into
-  the game itself; sys-botbase's virtual controller does not reach it. Times count polls, so they follow
+- Scripted input: `R2_INPUT` and `R2_INPUT2` (`src/runtime/input.cpp`) in `config/settings.cfg` inject presses into
+  the game itself, past SDL and Aurora: they prove nothing about real controllers. Times count polls, so they follow
   the game's own pace. `R2_UNLOCKS=<s>:2` opens every mission. A script that creates or erases a profile
   writes to the memory card on the SD: copy `saves/GLRE64_A.raw` first and put it back after.
+- sys-botbase's virtual controller goes through Horizon's `hid` service, SDL and Aurora like a real one. The console in handheld
+  mode is player 1, so it is player 2: the title menu, which listens to player 1, ignores it. `configure controllerType`
+  makes it a Pro Controller (3), a left Joy-Con (2) or a right one (1), `detachController` turns it off, and the press
+  that brings it back does not count. **sys-botbase takes a button name it does not know, `SL` and `SR` included, for `A`**
+  (`parseStringToButton` in its `util.c`): check names before sending them.
+- `R2_PAD_LOG=1` logs twice a second each of Horizon's controller slots as the system gives it, and what the game gets of ports
+  1 and 2. `R2_MENU_PAD=1` lets a controller open the − menu during a run scripted by `R2_INPUT`.
+- SDL picks a controller's button layout from its GUID, made here from a name: byte 14 of "Nintendo Switch Controller" is a `w`,
+  SDL's mark for a controller of Windows (`SDL_IsJoystickWGI`), and byte 15 is the player. From 27 to 28 December player 2, 1 there,
+  got the Windows layout: stick turned a quarter, D-pad shifted, no + or −. `switch/patches/sdl-dusklight-players.patch` clears byte 14.
 - RL-NX's ABI-only write-back (`src/recompiler/emit.cpp`, `abiLive`) assumes every function follows the
   EABI. Rebel Strike has hand-written routines that hand volatile registers back (the display-list walkers
   0x8003C5C4-0x8003CD14: `findNonAbi` now catches those). Any strange crash or wrong data on the Switch is

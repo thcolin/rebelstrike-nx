@@ -193,8 +193,11 @@ then gets three cores and runs slower. From the Album there is not enough memory
 | D-pad, Start | D-pad, + |
 
 For two players, turn on the second controller before choosing co-op or versus: the game only offers them with two. The
-first player is the console in handheld mode, or else the first controller; a single Joy-Con held sideways works. A player whose controller
-turns off during a game keeps his place, but the game does not pause.
+first player is the console in handheld mode, or else the first controller. A player whose controller turns off during a
+game keeps his place, but the game does not pause.
+
+A lone Joy-Con is held sideways, rail up. Its four buttons are A on the right, B at the bottom, X at the top and Y on the
+left, whatever is printed on them. SL is L, SR is R, pressing the stick is Z, and its − or + is Start.
 
 **−** opens the port's own menu over the game, and closes it. Up and down move, A switches a row:
 

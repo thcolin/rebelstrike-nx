@@ -30,6 +30,7 @@
 #if defined(__SWITCH__)
 extern "C" int SWITCH_PlayerOfJoystick(SDL_JoystickID id);  // SDL's Switch driver, as patched
 extern "C" void SWITCH_SetPlayers(int ports);
+extern "C" void switchPadLog(void);  // host_switch.cpp
 #endif
 
 namespace rt {
@@ -928,6 +929,9 @@ void poll() {
     }
     static const bool padLog = envFlag("R2_PAD_LOG");
     if (padLog && s_vblank % 30 == 0) {
+#if defined(__SWITCH__)
+        switchPadLog();
+#endif
         for (int i = 0; i < 2; i++) {
             const auto src = s_pads ? aurora::pad::port_controller(u32(i)) : 0;
             logf("pad", "port %d: err %d buttons %04X stick %d,%d c %d,%d triggers %u,%u controller %llu", i, st[i].err,

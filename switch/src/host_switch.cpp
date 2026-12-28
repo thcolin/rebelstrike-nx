@@ -593,6 +593,22 @@ bool nativeMovieOn() { return false; }
 }  // namespace rt
 #endif
 
+// R2_PAD_LOG=1 (input.cpp): each of Horizon's controller slots as the system gives it, before SDL and Aurora
+extern "C" void switchPadLog(void) {
+    static const HidNpadIdType ids[] = {HidNpadIdType_Handheld, HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3, HidNpadIdType_No4};
+    static PadState pads[5];
+    static bool ready = false;
+    for (int i = 0; i < 5; i++) {
+        if (!ready) padInitialize(&pads[i], ids[i]);
+        padUpdate(&pads[i]);
+        const HidAnalogStickState l = padGetStickPos(&pads[i], 0), r = padGetStickPos(&pads[i], 1);
+        if (const u32 style = padGetStyleSet(&pads[i]))
+            rt::logf("pad", "slot %s: style %X attributes %X buttons %llX sticks %d,%d %d,%d", i ? std::to_string(i).c_str() : "handheld",
+                     style, padGetAttributes(&pads[i]), (unsigned long long)padGetButtons(&pads[i]), l.x, l.y, r.x, r.y);
+    }
+    ready = true;
+}
+
 // Red Three: the deko3d renderer's entry points, for the headless build (RL_NX_DEKO=0); the deko
 // build's own definitions (switch/deko/device.cpp) replace these.
 extern "C" __attribute__((weak)) void aurora_switch_dk_boot_screen(const char*, float, const char*, const char*) {}

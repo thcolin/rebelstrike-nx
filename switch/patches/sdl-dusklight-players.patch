@@ -1,5 +1,6 @@
 One SDL joystick a player, made of one or more of Horizon's controller slots (switch/include/nx_slots.h): the console
 in handheld mode and a wireless controller can be two players, and a player keeps his place while his controller is off.
+A lone Joy-Con is read as held sideways.
 
 --- a/src/joystick/switch/SDL_sysjoystick.c
 +++ b/src/joystick/switch/SDL_sysjoystick.c
@@ -94,19 +95,20 @@ in handheld mode and a wireless controller can be two players, and a player keep
  
      SWITCH_UpdateConnections(false);
      for (int slot = 0; slot < SWITCH_MAX_PLAYERS; ++slot) {
-@@ -183,8 +218,9 @@
+@@ -183,8 +218,10 @@
  
  static SDL_GUID SWITCH_JoystickGetDeviceGUID(int device_index)
  {
 -    (void)device_index;
 -    return SDL_CreateJoystickGUIDForName("Nintendo Switch Controller");
 +    SDL_GUID guid = SDL_CreateJoystickGUIDForName("Nintendo Switch Controller");
++    guid.data[14] = 0; // the name puts a 'w' there: SDL would take player 2 for a controller of Windows, with other buttons
 +    guid.data[15] = (Uint8)SWITCH_DeviceIndexToSlot(device_index); // Aurora pins a port to a GUID: one a player
 +    return guid;
  }
  
  static SDL_JoystickID SWITCH_JoystickGetDeviceInstanceID(int device_index)
-@@ -236,12 +272,8 @@
+@@ -236,12 +273,8 @@
  // SDL's two motor strengths (0-65535) as HD rumble: the low motor at 160 Hz, the high one at 320 Hz (the
  // frequencies libnx's own example and most games use), the same on both sides of the controller. SDL stops a
  // rumble itself when its duration ends by calling this with 0, 0.
@@ -120,7 +122,7 @@ in handheld mode and a wireless controller can be two players, and a player keep
      PadState *pad = &g_pads[slot];
      SWITCH_RumbleSlot *r = &g_rumble[slot];
  
-@@ -251,9 +283,8 @@
+@@ -251,9 +284,8 @@
          return SDL_Unsupported();
      }
      if (style != r->style) {
@@ -131,7 +133,7 @@ in handheld mode and a wireless controller can be two players, and a player keep
          r->style = 0;
          if (R_FAILED(hidInitializeVibrationDevices(r->handles, count, id, (HidNpadStyleTag)style))) {
              return SDL_SetError("hidInitializeVibrationDevices failed");
-@@ -280,6 +311,20 @@
+@@ -280,6 +312,20 @@
      return true;
  }
  
@@ -152,13 +154,36 @@ in handheld mode and a wireless controller can be two players, and a player keep
  static bool SWITCH_JoystickRumbleTriggers(SDL_Joystick *joystick, Uint16 left_rumble, Uint16 right_rumble)
  {
      return SDL_Unsupported();
-@@ -310,34 +355,55 @@
+@@ -310,34 +356,80 @@
      return (Sint16)v;
  }
  
 +static HidAnalogStickState SWITCH_FurtherStick(HidAnalogStickState a, HidAnalogStickState b)
 +{
 +    return (Sint64)a.x * a.x + (Sint64)a.y * a.y >= (Sint64)b.x * b.x + (Sint64)b.y * b.y ? a : b;
++}
++
++// A single Joy-Con held sideways, rail up: its buttons by the place they then have (right A, bottom B, top X, left Y), SL
++// and SR as the triggers, the stick's click as R, its - or + as +.
++static u64 SWITCH_Sideways(u64 held, bool left)
++{
++    static const u64 map[][3] = { // left Joy-Con, right Joy-Con, what the game gets
++        { HidNpadButton_Down, HidNpadButton_X, HidNpadButton_A },
++        { HidNpadButton_Left, HidNpadButton_A, HidNpadButton_B },
++        { HidNpadButton_Right, HidNpadButton_Y, HidNpadButton_X },
++        { HidNpadButton_Up, HidNpadButton_B, HidNpadButton_Y },
++        { HidNpadButton_LeftSL, HidNpadButton_RightSL, HidNpadButton_ZL },
++        { HidNpadButton_LeftSR, HidNpadButton_RightSR, HidNpadButton_ZR },
++        { HidNpadButton_StickL, HidNpadButton_StickR, HidNpadButton_R },
++        { HidNpadButton_Minus, HidNpadButton_Plus, HidNpadButton_Plus },
++    };
++    u64 out = 0;
++    for (int i = 0; i < (int)SDL_arraysize(map); ++i) {
++        if (held & map[i][left ? 0 : 1]) {
++            out |= map[i][2];
++        }
++    }
++    return out;
 +}
 +
  static void SWITCH_JoystickUpdate(SDL_Joystick *joystick)
@@ -192,28 +217,30 @@ in handheld mode and a wireless controller can be two players, and a player keep
 +        PadState *pad = &g_pads[i];
 +        if (!(g_mask[joystick->hwdata->slot] & (1u << i))) {
 +            continue;
-+        }
-+        padUpdate(pad);
-+        if (!padIsConnected(pad)) {
-+            continue;
          }
 -        if (held & (HidNpadButton_LeftSR | HidNpadButton_RightSR)) {
 -            held |= HidNpadButton_R;
++        padUpdate(pad);
++        if (!padIsConnected(pad)) {
++            continue;
++        }
 +        connected = true;
 +        u64 b = padGetButtons(pad);
 +        const u32 styles = padGetStyleSet(pad);
-+        // A single Joy-Con held sideways exposes SL/SR as its only shoulder buttons: they are L and R.
-+        if (styles & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight)) {
-+            if (b & (HidNpadButton_LeftSL | HidNpadButton_RightSL)) {
-+                b |= HidNpadButton_L;
-+            }
-+            if (b & (HidNpadButton_LeftSR | HidNpadButton_RightSR)) {
-+                b |= HidNpadButton_R;
-+            }
++        HidAnalogStickState sl = padGetStickPos(pad, 0), sr = padGetStickPos(pad, 1);
++        const u32 joycons = padGetAttributes(pad) & (HidNpadAttribute_IsLeftConnected | HidNpadAttribute_IsRightConnected);
++        const bool single = (styles & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight)) != 0;
++        // Horizon gives a lone Joy-Con as a pair of which one is missing, unless its player told the console it is held sideways.
++        if (single || ((styles & HidNpadStyleTag_NpadJoyDual) && (joycons == HidNpadAttribute_IsLeftConnected ||
++                                                                  joycons == HidNpadAttribute_IsRightConnected))) {
++            const bool left = single ? (styles & HidNpadStyleTag_NpadJoyLeft) != 0 : joycons == HidNpadAttribute_IsLeftConnected;
++            b = SWITCH_Sideways(b, left);
++            sl = left ? (HidAnalogStickState){ -sl.y, sl.x } : (HidAnalogStickState){ sr.y, -sr.x };
++            sr = (HidAnalogStickState){ 0 };
 +        }
 +        held |= b;
-+        l = SWITCH_FurtherStick(l, padGetStickPos(pad, 0));
-+        r = SWITCH_FurtherStick(r, padGetStickPos(pad, 1));
++        l = SWITCH_FurtherStick(l, sl);
++        r = SWITCH_FurtherStick(r, sr);
 +        if (styles & HidNpadStyleTag_NpadGc) {
 +            has_gc_triggers = true;
 +            gc_l = SDL_max(gc_l, (int)padGetGcTriggerPos(pad, 0));
@@ -226,7 +253,7 @@ in handheld mode and a wireless controller can be two players, and a player keep
      u64 changed = held ^ joystick->hwdata->previous_buttons;
      if (changed) {
          for (int i = 0; i < NB_BUTTONS; i++) {
-@@ -349,18 +415,13 @@
+@@ -349,18 +441,13 @@
      }
      joystick->hwdata->previous_buttons = held;
  

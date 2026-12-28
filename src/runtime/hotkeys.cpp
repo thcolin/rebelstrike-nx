@@ -355,9 +355,9 @@ void tick() {
     selfTest();
     refreshModifiers();
     const bool enabled = !gfx::menuOpen() && !s_cap.active && (!automated() || test);
-    static const bool menuPad = !getenv("R2_MENU_PAD") || atoi(getenv("R2_MENU_PAD")) != 0;  // RL-NX
+    // scripted runs (R2_INPUT) never open it by hand, except with R2_MENU_PAD=1
+    static const bool menuInput = getenv("R2_MENU_PAD") ? atoi(getenv("R2_MENU_PAD")) != 0 : !automated();  // RL-NX
     // RL-NX: one query for both. While the panel is open the hotkeys are off but the menu still needs presses.
-    const bool menuInput = menuPad && !automated();  // scripted runs (R2_INPUT) never open it by hand
     const Set padNow = enabled || menuInput ? heldPad() : Set{};
     if (menuInput) pollMenuPad(padNow);
     const Set held[kDevices] = {enabled ? padNow : Set{}, enabled ? heldKeys() : Set{}};
