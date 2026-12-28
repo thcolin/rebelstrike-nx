@@ -1,14 +1,58 @@
-# Co-op and versus on the console
+# Every mission on the console
 
-Every co-op mission and every versus arena, played on a Switch by scripts on 28 December 2026: handheld mode, 16:9 at 720 lines, CPU
-at 1785 MHz by sys-clk, the game started from the HOME menu, the shader pack in place. Each was opened, played for thirty seconds or more, and looked at on
-captures. Both players fire and steer without aiming at anything, so the battles are not those of real players. Nothing here says
-that a mission can be finished.
+Every single-player mission, every co-op mission and every versus arena, played on a Switch by scripts on 28 December 2026:
+handheld mode, 16:9 at 720 lines, CPU set to 1785 MHz by the sys-clk tool, the game started from the HOME menu, with the
+[shader pack](../README.md#4-optional-the-shader-pack) in place. Each was opened, played for half a minute or more, and looked at on captures. The scripts fire and steer without aiming at anything, so
+the battles are not those of real players. Nothing here says that a mission can be finished.
 
-- **Average** and **lowest**: frames a second over fifty seconds of play, and the lowest of those seconds.
-- **Under 30**: how many of the fifty seconds are under 30 frames a second. The game slows down there.
-- **Memory** and **images**: MiB of the heap never used at the worst moment of the run, and the largest figure for the renderer's
-  images in the log's half-minute reports. Peaks of a frame or two, on the way back to the menus, are higher.
+- **Average** and **lowest**: frames a second over the seconds of play, and the lowest of those seconds. Fifty seconds in co-op and
+  versus, unless a note says otherwise.
+- **Under 30**: how many of those seconds are under 30 frames a second. The game slows down there.
+- **Memory** and **images**: MiB of the game's memory never used in the whole run, so what was left at the worst moment; and the most
+  the textures and pictures took, read every half minute. They take more for a frame or two on the way back to the menus.
+
+## Single player
+
+The seconds of play are those between the movies and the loadings, so their number changes from one mission to the next: a craft that
+crashes or a mission that fails gives fewer.
+
+| Mission | Average | Lowest | Under 30 | Memory | Images |
+|---|---|---|---|---|---|
+| Revenge of the Empire | 48 | 31 | 0 of 98 | 385 | 246 |
+| Tatooine Training | 58 | 52 | 0 of 121 | 389 | 280 |
+| Defiance on Dantooine | 51 | 44 | 0 of 33 | 385 | 247 |
+| Raid at Bakura | 60 | 55 | 0 of 99 | 356 | 263 |
+| Death Star Rescue | 60 | 58 | 0 of 108 | 356 | 264 |
+| Relics of Geonosis | 59 | 50 | 0 of 102 | 420 | 264 |
+| Defenders of Ralltiir | 28 | 17 | 59 of 98 | 421 | 263 |
+| Extraction from Ralltiir | 45 | 29 | 1 of 109 | 420 | 264 |
+| Deception at Destrillion | 32 | 28 | 6 of 43 | 388 | 262 |
+| Flight from Bespin | 60 | 60 | 0 of 108 | 420 | 255 |
+| Battlefield Hoth | 40 | 37 | 0 of 106 | 355 | 264 |
+| Escape from Hoth | 55 | 51 | 0 of 102 | 387 | 250 |
+| Trials of a Jedi | 50 | 46 | 0 of 101 | 418 | 250 |
+| Guns of Dubrillion | 47 | 34 | 0 of 107 | 483 | 248 |
+| Speeder Bike Pursuit | 46 | 28 | 1 of 40 | 418 | 250 |
+| Triumph of the Rebellion | 24 | 21 | 106 of 106 | 356 | 273 |
+| Fondor Shipyard Assault | 60 | 44 | 0 of 92 | 356 | 273 |
+| Attack on the Executor | 52 | 38 | 0 of 100 | 349 | 250 |
+| The Sarlacc Pit | 39 | 36 | 0 of 84 | 387 | 253 |
+| Rebel Endurance | 60 | 60 | 0 of 83 | 353 | 247 |
+
+The first visits to these twenty missions had four shaders to compile in all: the pack had the others. Tatooine, the Death Star,
+Bespin, the escape from Hoth and the Trials were played a second time on foot, walking.
+
+Two missions showed a fault of the port: the water of Dantooine was a sheet of dots, and the swamp of the Trials had hard bright waves
+where the Linux version, drawing at the GameCube's own 480 lines, has a smooth surface. Both had one cause, corrected the same day.
+The Revenge of the Empire, Dantooine and the Trials were then played again: their figures above are from after the correction, those
+of the other missions from before. The co-op mission on Kothlis, which has water too, was looked at again. The picture of the last speeder bike crash, large yellow pieces of wreck, was not met on Linux at the same moment: it
+looks like the game's own debris in the light of the forest, which is not proven.
+
+## German, Spanish and Italian
+
+Seen for each on 28 December, with their accents: the title, the options and most of their pages, the mission selection, the messages
+of the training on Tatooine and the pause menu. The voices stay English or French. Two things look odd and are the same on Linux: the ranks of
+the Heroes list lose their accented letters ("Anf nger", "Alf rez"), and a page that closes stretches its texts into stripes.
 
 ## Co-op
 

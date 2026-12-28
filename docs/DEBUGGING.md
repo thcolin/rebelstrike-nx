@@ -100,6 +100,13 @@ At 40 frames a second the speed is right within about 10% (the step follows an i
   of up to 10 s, `write_ms` and `flush_ms` of the `LOGIO` lines included. The game gives a disc command ten seconds, then shows
   its "turn the console off" screen, so from eight seconds on `discAsyncWatch` holds the game until the bytes come.
   `R2_DISC_STALL=<seconds>:<n>` makes one read take n seconds more. The log's second line gives the card's free space.
+- The start reads every pipeline the console has ever met, `cache/aurora/pipeline_cache.db`, 25 MB after every mission. Aurora asks for
+  them in the order they were first drawn, scattered over the file: at 32 KB and 8 ms a read, the time between "Creating WebGPU
+  instance" and "Aurora up" grew from 9 to 17 seconds on 28 December, longer after each new mission. `switch/src/sqlite_vfs.cpp`
+  now reads the file whole for the start, 1.5 seconds. Its `SQLVFS` lines give the reads and their time.
+- A picture that is wrong on the Switch and right on Linux with the same script: make the shader return one of its own values
+  (`prev = vec4f(...)` at the end of `build_shader_source`, `lib/gx/shader.cpp`) and compare the two captures, value after value.
+  Dantooine's water was found so: its relief is computed with 1,024 passes as the mission loads (`patches/aurora/0208`).
 - Finding the function the write-back breaks: give every function in an address range the full store
   (temporary, in `findNonAbi`: insert the `g_ir` entries of `lo-hi` into `g_nonAbi`), build, look at the
   screen, halve the range. About 10 minutes a build; 13 builds went from the whole game to four

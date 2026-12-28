@@ -37,29 +37,25 @@ Looking for the game before this one, Rogue Leader? digdat0's
 |---|---|
 | Title, menus, movies | ✅ |
 | Revenge of the Empire, the first mission | ✅ played to its end on the console |
-| Six more missions: training on Tatooine, the Death Star rescue, Relics of Geonosis, Defenders of Ralltiir, Extraction from Ralltiir, Hoth | ✅ each run on the console for a minute or more by a script |
-| The other thirteen missions | 🟡 seen on Linux, not on the console yet |
+| The other nineteen single-player missions | ✅ each played on the console for half a minute or more by a script, [with its frame rate](docs/CONSOLE_RUNS.md); their ends not reached there |
 | Co-op (13 missions) and versus (23 arenas), split screen | ✅ each played on the console for half a minute or more by a script, [with its frame rate](docs/CONSOLE_RUNS.md); none played to its end there. A second controller tried with virtual ones only |
 | True 16:9 at 720 lines, or 4:3 with bars | ✅ both on the console, and from one to the other during the game |
 | Saves: create, load after a restart | ✅ |
 | Text and voices in French | ✅ |
-| Text in German, Spanish or Italian | 🟡 seen on Linux, not on the console yet. Of the 948 texts read, out of 1,037, none is missing; in Spanish the disc itself left two in English |
+| Text in German, Spanish or Italian | ✅ looked at on the console: title, options, mission selection, messages of a mission and pause menu. Of the 948 texts read, out of 1,037, none is missing; in Spanish the disc itself left two in English. In the Heroes list the ranks lose their accented letters, on Linux too |
 | Sound | 🟡 heard on the console, with cuts in the slow battles. On 26 December their cause was fixed and the decoder of the music and voices replaced; a program found its output identical to the old one's, nobody has listened to it yet |
 | Docked mode | ❔ not tried. The port always gives the Switch a 720p picture |
-
-"Seen on Linux" means this code, built for Linux with Red Three's renderer and played by a script on a deterministic clock.
-It proves the game, its missions and its texts. It says nothing of the Switch's own renderer, speed or controllers.
 
 Known problems:
 
 - **Below 30 fps the game slows down** instead of skipping: at 20 fps it runs at about two thirds of its speed. Above 30
   fps it keeps its real speed.
-- Defenders of Ralltiir drops to about 20 fps for some ten seconds at the height of the battle in 16:9 at 720 lines. In 4:3
-  at 480 lines its lowest second is 24.
+- Two single-player missions stay under 30 fps for much of the time, so in slow motion: Triumph of the Rebellion, at 21 to 26 all
+  along, and the battle in Defenders of Ralltiir, down to 17. In 4:3 at 480 lines the lowest second of Defenders is 24.
 - With two players the heaviest scenes stay under 30 fps for much of the time, so in slow motion: Hoth, the Imperial Academy and
   Strike at the Core in co-op; the walkers on Endor, both races on bikes and Hoth's two ground arenas in versus.
 - 16:9 shows more of the world, so it costs more: 14 % more draws a frame over Ralltiir on Linux. Two players cost more still, up to
-  13,800 draws a frame against 10,200 in the heaviest solo flight measured. The menu can go back to 4:3 and to 480 lines.
+  13,800 draws a frame against 10,200 in the heaviest single-player flight measured. The menu can go back to 4:3 and to 480 lines.
 - The first visit to a mission can run at 10 to 25 fps while the Switch compiles its shaders, with parts of the scenery
   missing until they are ready. They are kept on the SD
   card, so the next visits are not affected. A [shader pack](#4-optional-the-shader-pack) makes part of them ahead.
@@ -73,29 +69,30 @@ This port starts from Red Three, a desktop port, and may share its own problems:
 
 ## Performance
 
-Measured on a Switch in handheld mode on 26 December 2026, with the shaders of these missions already compiled and the
-game started from the HOME menu.
-[sys-clk](https://github.com/retronx-team/sys-clk), a tool that sets the console's clocks, was at CPU 1785 MHz; the port
-itself asks for GPU 460 MHz. The game was then drawn in 4:3 at 480 lines, and without the changes of 27 December. **At the console's stock CPU clock the game has not been measured**, and is certainly slower.
+Measured on a Switch in handheld mode on 28 December 2026, in 16:9 at 720 lines, by scripts, the game started from the HOME menu
+with the shader pack in place. [sys-clk](https://github.com/retronx-team/sys-clk), a tool that sets the console's clocks, was at
+CPU 1785 MHz; the port itself asks for GPU 460 MHz. **At the console's stock CPU clock the game has not been measured**, and is
+certainly slower.
 
-| Scene | Average fps |
+| Average fps | Missions |
 |---|---|
-| Training on Tatooine, Death Star rescue | 60 |
-| Relics of Geonosis | 57 to 60 |
-| Extraction from Ralltiir | 46 |
-| Revenge of the Empire, the first thirty seconds of flight | 42 |
-| Revenge of the Empire, the rest | 44 to 57 |
-| Defenders of Ralltiir | 40, with the drop described above |
-| Hoth, on foot | 40, never under 30 |
+| 60 | Raid at Bakura, Death Star Rescue, Flight from Bespin, Fondor Shipyard Assault, Rebel Endurance |
+| 50 to 59 | Relics of Geonosis (59), Tatooine Training (58), Escape from Hoth (55), Attack on the Executor (52), Defiance on Dantooine (51), Trials of a Jedi (50) |
+| 40 to 49 | Revenge of the Empire (48), Guns of Dubrillion (47), Speeder Bike Pursuit (46), Extraction from Ralltiir (45), Battlefield Hoth (40) |
+| 30 to 39 | The Sarlacc Pit (39), Deception at Destrillion (32) |
+| under 30 | Defenders of Ralltiir (28), Triumph of the Rebellion (24) |
 
-The same scripted flight of Defenders of Ralltiir, once each, over 68 seconds. The last three on 28 December:
+The lowest second of each, co-op and versus are in [docs/CONSOLE_RUNS.md](docs/CONSOLE_RUNS.md).
+
+Defenders of Ralltiir again, with an earlier script that flies elsewhere in the battle and is measured from its first second, over 68
+seconds. The four lines are the same flight, once each:
 
 | Version, picture | Average fps | Lowest second | Graphics thread, ms a frame |
 |---|---|---|---|
 | 26 December, 4:3 at 480 lines | 40.5 | 19 | 18.4 |
-| Now, 4:3 at 480 lines | 45.0 | 24 | 14.6 |
-| Now, 16:9 at 720 lines (the default) | 37.8 | 19 | 19.1 |
-| Now, 16:9 at 720 lines, `R2_FIFO_FAST=0` | 32.4 | 15 | 25.0 |
+| 28 December, 4:3 at 480 lines | 45.0 | 24 | 14.6 |
+| 28 December, 16:9 at 720 lines (the default) | 37.8 | 19 | 19.1 |
+| 28 December, 16:9 at 720 lines, `R2_FIFO_FAST=0` | 32.4 | 15 | 25.0 |
 
 One thread sets the pace: the one that turns the GameCube's graphics commands into the Switch's.
 
