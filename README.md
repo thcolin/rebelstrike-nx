@@ -61,6 +61,8 @@ Known problems:
   13,800 draws a frame against 10,200 in the heaviest solo flight measured. The menu can go back to 4:3 and to 480 lines.
 - The first visit to a mission can run at 10 to 25 fps while the Switch compiles its shaders. They are kept on the SD
   card, so the next visits are not affected. A [shader pack](#4-optional-the-shader-pack) makes part of them ahead.
+- The game stands still when the SD card does. Twice in some fifty runs a card stopped answering, for 16 seconds and for a
+  minute and a half. The game goes on afterwards; it used to stop on an error screen.
 - The first start after copying large files to the SD card takes much longer than the next ones: each read from the card
   then takes ten times longer for a while. Nothing in the port was found to cause it.
 

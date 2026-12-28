@@ -94,6 +94,10 @@ At 40 frames a second the speed is right within about 10% (the step follows an i
   second logs `disc: waiting <n> s: DVD read ...` every second (taken but not finished: stuck in the SD read; not
   taken: the worker is not running); freeze captures list it under the disc commands. perf.cfg `disc_async 0`
   reads on the game thread again.
+- An SD card can stall: on 28 December one read of 4 KB took 16 s, and another run spent a minute and a half on reads and writes
+  of up to 10 s, `write_ms` and `flush_ms` of the `LOGIO` lines included. The game gives a disc command ten seconds, then shows
+  its "turn the console off" screen, so from eight seconds on `discAsyncWatch` holds the game until the bytes come.
+  `R2_DISC_STALL=<seconds>:<n>` makes one read take n seconds more. The log's second line gives the card's free space.
 - Finding the function the write-back breaks: give every function in an address range the full store
   (temporary, in `findNonAbi`: insert the `g_ir` entries of `lo-hi` into `g_nonAbi`), build, look at the
   screen, halve the range. About 10 minutes a build; 13 builds went from the whole game to four

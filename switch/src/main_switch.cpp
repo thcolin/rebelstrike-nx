@@ -139,6 +139,10 @@ int main(int argc, char** argv) {
         printf(RL_NX_APP " %s, build %s\n", rl_nx_version_label, rl_build_stamp);  // RL-NX: the log's first line
     else
         printf("warning: no log file at %s\n", RL_LOG_PATH);
+    // a card almost full stalls or refuses writes
+    if (s64 left = 0, all = 0; R_SUCCEEDED(fsFsGetFreeSpace(fsdevGetDeviceFileSystem("sdmc"), "/", &left)) &&
+                               R_SUCCEEDED(fsFsGetTotalSpace(fsdevGetDeviceFileSystem("sdmc"), "/", &all)))
+        printf("SD card: %.1f GiB free of %.0f\n", double(left) / (1 << 30), double(all) / (1 << 30));
 
     // Title takeover: applet mode has too little memory for the 256 MiB guest arena.
     const AppletType applet = appletGetAppletType();
