@@ -70,7 +70,7 @@ void loadOptions() {
     // Optional: with no file everything starts at its default.
     FILE* f = fopen(RL_SD_ROOT "/config/settings.cfg", "r");
     if (!f) return;
-    char line[512];
+    char line[8192];  // an R2_INPUT script is long
     while (fgets(line, sizeof line, f)) {
         char* p = line;
         while (*p == ' ' || *p == '\t') p++;
